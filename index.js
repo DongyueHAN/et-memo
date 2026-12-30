@@ -1,0 +1,587 @@
+import {randomUUID} from 'node:crypto';
+import {unifyDomain,migrationView,dismissMigration,grantKey} from './src/dsh/unified-scope.js';
+import {
+  PERSONAL_SCOPE, MemoryError,
+  createMemoryEngine,
+} from './src/core/index.js';
+import {learnUserStatement,ownerUser,ownerTurn} from './src/dsh/learn.js';
+import {livePreset,recordedPreset,XIAOZI_PRESET} from './src/dsh/preset.js';
+import {writeEvidence} from './src/dsh/write-evidence.js';
+import {receiverPolicy,receiverHeaderAllowed,nativePrivateHistory} from './src/dsh/receiver-policy.js';
+import {createHistoryAccess,historyTool} from './src/dsh/recall.js';
+import {createSessionCatalog} from './src/dsh/session-catalog.js';
+import {createOrganizer} from './src/dsh/maintenance.js';
+import {memoryDomainSpec} from './src/dsh/schema.js';
+import {historyPolicyDomainSpec,createGlobalHistoryPolicy} from './src/dsh/global-history-policy.js';
+import {buildScopedMemoryTools} from './src/dsh/tools.js';
+import {MEMORY_RPC_CHANNEL, createMemoryAdmin} from './src/dsh/admin.js';
+import {createMemoryCommand} from './src/dsh/command.js';
+import {createChatToolsConfig} from './src/dsh/chat-tools-config.js';
+
+export const inject = ['storageDomain', 'systemPrompt', 'tools', 'agents'];
+
+const DEFAULT_CONFIG = Object.freeze({
+  presetBindings: ['vox-companion'],
+  injectionChars: 2000,
+});
+
+function messageText(message) {
+  if (typeof message?.content === 'string') return message.content;
+  if (!Array.isArray(message?.content)) return '';
+  return message.content.filter((block) => block?.type === 'text')
+    .map((block) => block.text ?? '').join('\n');
+}
+
+function errorText(error) {
+  return error instanceof Error ? error.stack ?? error.message : String(error);
+}
+
+function logError(ctx, message, error) {
+  const logger = ctx.logger;
+  if (logger?.warn) logger.warn(`[et-memory] ${message}: ${errorText(error)}`);
+}
+
+function turnBoundary(ctx, session) {
+  try {
+    return ctx.agents.turnBoundaryOf(session);
+  } catch {
+    return null;
+  }
+}
+
+
+/**
+ * The host half of et-memory. The session log stays DSH's; this plugin stores
+ * only explicit memory records, pending candidates, queued directive writes,
+ * and which scope a session is allowed to read.
+ */
+export async function apply(root, rawConfig = {}) {
+  const config = {...DEFAULT_CONFIG, ...rawConfig};
+  const domain = await root.storageDomain.open(memoryDomainSpec);
+  const engine = createMemoryEngine({
+    tables: {
+      records: domain.table('records'),
+      revisions: domain.table('revisions'),
+      candidates: domain.table('candidates'),
+      writes: domain.table('writes'),
+      bindings: domain.table('bindings'), runs:domain.table('runs'), maintenance: domain.table('maintenance'), forgotten:domain.table('forgotten'),
+    },
+    injectionChars: Number.isFinite(config.injectionChars) ? config.injectionChars : DEFAULT_CONFIG.injectionChars,
+  });
+
+  // Until all durable rows and their grant keys agree, publish NO tools,
+  // prompts or control RPC. A failed storage write is resumed on next open.
+  try {
+    await engine.recover();
+    await unifyDomain(domain);
+    for(const [id] of [...domain.table('couplings').entries()])await settleCoupling(id);
+  } catch(error){await domain.close();throw error;}
+  // Reconcile a crashed assistant-on change: its receiver epoch is the commit
+  // point. If it didn't commit, restore exactly the old (possibly absent) grant.
+  async function settleCoupling(id){
+    const journal=domain.table('couplings'),pending=journal.get(id);
+    if(!pending)return;
+    const current=domain.table('receivers').get(id),grants=domain.table('grants'),key=grantKey(PERSONAL_SCOPE,id);
+    if(!current?.enabled||current.epoch!==pending.epoch){
+      if(pending.beforeGrant)await grants.put(key,pending.beforeGrant);
+      else await grants.delete(key);
+    }
+    await journal.delete(id);
+  }
+  const organizer=createOrganizer({engine,runs:domain.table('runs'),route:()=>root.get?.('agentDefaultModel')?.currentSelection(),llm:()=>root.get?.('llm')});
+  await organizer.recover();
+  const chatTools=createChatToolsConfig({
+    configEditor:()=>root.get?.('configEditor'),profileContext:()=>root.get?.('profileContext'),
+    agentPresets:()=>root.get?.('agentPresets'),metadata:domain.table('chattoolconfig'),
+  });
+  const attachments = new Map();
+  const eventChains = new Map();
+  const pendingBindings=new WeakMap();
+  const pendingBindingJobs=new Set();
+  const receiverSettings=domain.table('receivers'),grantStore=domain.table('grants');
+  const receiverMutations=new Map(),controlQueues=new Map();
+  let disposed = false;
+  let policyDomain,historyPolicy;
+  const updateHistoryTools=()=>{for(const attachment of attachments.values())refreshHistoryTool(attachment)};
+  try{policyDomain=await root.storageDomain.open(historyPolicyDomainSpec);historyPolicy=createGlobalHistoryPolicy({table:policyDomain.table('policy'),onChanged:updateHistoryTools});}
+  catch(error){await policyDomain?.close().catch(()=>{});policyDomain=null;historyPolicy=createGlobalHistoryPolicy({onChanged:updateHistoryTools});logError(root,'global history policy unavailable; history remains disabled',error)}
+  // Preserve v6's disabled native-default decision as an upgrade hint only.
+  // Explicit receiver toggling thereafter is independent of legacy grants.
+  const legacyDefaultOff=new Set([...grantStore.entries()].map(([,g])=>g).filter(g=>g.scope===PERSONAL_SCOPE&&g.enabled===false).map(g=>g.sourceId));
+
+  const presetOf=agent=>livePreset(agent,root.get?.('agentPresets'));
+  const registry=()=>root.get?.('workspaceRegistry');
+  const archived=id=>registry()?.archivedSessionIds?.includes(id)===true;
+  const bindingOf=id=>engine.bindingFor(id);
+  const settingsOf=id=>receiverSettings.get(id);
+  function roleOf(id,preset){
+    return receiverPolicy({preset,binding:bindingOf(id),setting:settingsOf(id),
+      defaultEnabled:config.presetBindings.includes(XIAOZI_PRESET)&&!legacyDefaultOff.has(id)});
+  }
+  function privateScopeOf(id,observation){
+    const binding=bindingOf(id),setting=settingsOf(id);
+    if(setting?.everEnabled)return binding&&binding.scope===setting.scope?binding.scope:undefined;
+    if(observation&&nativePrivateHistory(observation.header,observation.events))return binding?.scope??undefined;
+    return null;
+  }
+  const sessionCatalog=createSessionCatalog({
+    controller:()=>root.get?.('sessionController'),workspace:registry,agentFor:id=>root.agents.get(id),presetOf,
+    liveMetadata:session=>root.get?.('sessionQuery')?.getListMetadata?.(session),
+    titleOf:session=>root.get?.('sessionProjections')?.getProjections?.(session,['title'])?.values?.title,
+    privateScopeOf:id=>privateScopeOf(id),
+  });
+  function privacyMetadata(row){
+    const privateScope=privateScopeOf(row.id);
+    return {...row,privateScope:privateScope??null,privateUnknown:privateScope===undefined};
+  }
+  async function metadata(signal){return (await sessionCatalog.metadata(signal)).map(privacyMetadata);}
+  const historyAccess=createHistoryAccess({
+    grants:domain.table('grants'),query:()=>root.get?.('sessionQuery'),workspace:registry,presetOf,
+    bindingOf,listBindings:()=>engine.listBindings(),privateScopeOf,
+    receiverOf:agent=>attachments.get(String(agent.id))?.agent===agent&&attachments.get(String(agent.id))?.currentScope()===true,
+    listSessionMetadata:metadata,globalPolicy:historyPolicy,
+  });
+  const liveOwnerSession=agent=>!disposed&&!!agent&&root.agents.get(String(agent.id))===agent&&receiverHeaderAllowed(agent.session?.header)&&agent.session?.inheritedEventCount===0;
+  const eligible=agent=>liveOwnerSession(agent)&&!receiverMutations.has(String(agent.id))&&
+    !archived(String(agent.id))&&roleOf(String(agent.id),presetOf(agent)).enabled&&hasScope(String(agent.id),roleOf(String(agent.id),presetOf(agent)).scope);
+
+  // Ask the selected host root, not our own registration list. For example,
+  // RC.5's shipped chat root permits only web_search/web_fetch. PTC may expose
+  // program bindings rather than direct tools: never override either root.
+  function nativeSearchAccess(agent,toolStep){
+    try {
+      const declarations=toolStep?.agent===agent?toolStep.declarations:agent.ctx?.tools?.getAll?.(agent);
+      if(!Array.isArray(declarations))return {known:false,memory:false,history:false,program:false};
+      const names=new Set(declarations.map(tool=>tool.name));
+      return {known:true,memory:names.has('vox_memory_search'),history:historyPolicy.read().enabled&&names.has('vox_history_search'),program:names.has('run_code')};
+    }catch{return {known:false,memory:false,history:false,program:false};}
+  }
+
+  const hasScope=(_sessionId,scope)=>scope===PERSONAL_SCOPE;
+  function isBlank(agent){
+    try{
+      const m=root.get?.('sessionQuery')?.getListMetadata?.(agent.session);
+      return m?.blank!==false&&!agent.session.snapshotEvents().some(e=>['turn/start','user/message','assistant/message'].includes(e.type));
+    }catch{return false}
+  }
+  function running(agent){
+    return agent?.status==='running'||turnBoundary(root,agent?.session)?.openTurnStartSeq!=null;
+  }
+  function nextSeq(agent){
+    const seq=agent?.session?.seq;
+    if(Number.isSafeInteger(seq)&&seq>=0)return seq;
+    return Math.max(0,(agent?.session?.snapshotEvents()?.at(-1)?.seq??-1)+1);
+  }
+  function receiverRecord(enabled,scope,agent,everEnabled){
+    return {enabled,scope,epoch:randomUUID(),fromSeq:nextSeq(agent),everEnabled,changedAt:Date.now()};
+  }
+  function discardQueued(sessionId){
+    return (async()=>{for(const w of await engine.listWrites({state:'queued'}))if(w.source?.sessionId===sessionId)await engine.discardWrite(w.id)})();
+  }
+  // The fence is synchronous: old prompt/tool closures and queued writes
+  // cannot use a receiver while its durable permission is being changed.
+  // Serialize same-session changes; no new attachment until the last settles.
+  function mutateReceiver(sessionId,work,receiver=true){
+    // Source-only access changes are serialized with assistant-on, but must
+    // not detach tools or cancel learning in an already-admitted native turn.
+    const token={};
+    if(receiver){receiverMutations.set(sessionId,token);detach(sessionId);}
+    const job=Promise.resolve(controlQueues.get(sessionId)).catch(()=>{}).then(async()=>{
+      if(receiver)await eventChains.get(sessionId);
+      await settleCoupling(sessionId);
+      return work();
+    });
+    controlQueues.set(sessionId,job);
+    return job.finally(async()=>{
+      if(controlQueues.get(sessionId)===job)controlQueues.delete(sessionId);
+      if(!receiver||receiverMutations.get(sessionId)!==token)return;
+      receiverMutations.delete(sessionId);
+      const live=root.agents.get(sessionId);
+      if(live&&!disposed)await consider(live).catch(error=>logError(root,'refreshing receiver',error));
+    });
+  }
+
+  async function bindFromSettings(sessionId,scope){
+    if(scope!==PERSONAL_SCOPE)throw new MemoryError('INVALID_SCOPE','记忆已经统一，请刷新小紫设置。');
+    if(!bindingOf(sessionId)||!liveOwnerSession(root.agents.get(sessionId)))throw new MemoryError('SCOPE_DENIED','请先在此会话中开启紫 · 助手。');
+    return {changed:false};
+  }
+
+  async function setReceiver(sessionId,enabled,requestedScope,signal){
+    if(requestedScope!==undefined&&!hasScope(sessionId,requestedScope))throw new MemoryError('INVALID_SCOPE','记忆已经统一，请刷新小紫设置。');
+    return mutateReceiver(sessionId,async()=>{
+      const agent=root.agents.get(sessionId),prior=settingsOf(sessionId),bound=bindingOf(sessionId);
+      signal?.throwIfAborted();
+      if(enabled){
+        if(!liveOwnerSession(agent)||!presetOf(agent)||archived(sessionId))throw new MemoryError('SCOPE_DENIED','请打开有效的未归档会话。');
+        if(running(agent))throw new MemoryError('SESSION_BUSY','请在本轮完成后开启紫 · 助手。');
+        if(prior?.enabled&&roleOf(sessionId,presetOf(agent)).enabled)return {message:'紫 · 助手已开启。'};
+        const preset=presetOf(agent),record=receiverRecord(true,PERSONAL_SCOPE,agent,true);
+        const still=()=>liveOwnerSession(agent)&&presetOf(agent)===preset&&!running(agent)&&!archived(sessionId);
+        if(!bound)await engine.bindSession(sessionId,PERSONAL_SCOPE,{source:'user'});
+        if(!still())throw new MemoryError('SESSION_BUSY','会话已变化，请在空闲时重试。');
+        signal?.throwIfAborted();
+        await receiverSettings.put(sessionId,record);
+        if(!still()){
+          await receiverSettings.put(sessionId,receiverRecord(false,PERSONAL_SCOPE,agent,true));
+          throw new MemoryError('SESSION_BUSY','会话已变化，助手仍关闭。');
+        }
+        return {message:'已开启紫 · 助手。历史检索服从独立全局授权。'};
+
+      }
+      if(!agent&&!bound&&!prior)throw new MemoryError('NOT_FOUND','未找到此会话。');
+      const hadPrivate=!!prior?.everEnabled||!!(agent&&roleOf(sessionId,presetOf(agent)).enabled)||bound?.source==='preset';
+      await receiverSettings.put(sessionId,receiverRecord(false,PERSONAL_SCOPE,agent,hadPrivate));
+      await discardQueued(sessionId);
+      return {message:'已关闭紫 · 助手。全局历史检索设置未改变。'};
+    });
+  }
+
+  async function settleNativeBinding(id){
+    const agent=root.agents.get(id);
+    if(liveOwnerSession(agent)&&presetOf(agent)===XIAOZI_PRESET&&!bindingOf(id)&&!receiverMutations.has(id))
+      await consider(agent);
+  }
+  async function sessionControls(id,signal){
+    await settleNativeBinding(id);signal?.throwIfAborted();
+    const native=await sessionCatalog.metadataOne(id,signal),row=native?privacyMetadata(native):null;
+    // Old clients cannot toggle or infer an individual source anymore.
+    const source={enabled:false,scope:null,scopes:[],storedScopes:[],allowedScopes:[],defaulted:false,deprecated:true};
+    if(!row?.exists)return {sessionId:id,exists:false,source,globalHistory:historyPolicy.read(),
+      receiver:{enabled:false,scope:null,allowedScopes:[],defaulted:false},canToggleSource:false,canToggleReceiver:false,reason:'未找到原生会话。'};
+    const binding=bindingOf(id),role=roleOf(id,row.preset),agent=root.agents.get(id),live=liveOwnerSession(agent)&&!!presetOf(agent);
+    const canEnable=live&&!row.archived&&!running(agent)&&row.membershipKnown!==false;
+    const receiverAllowed=binding&&(!row.blank||role.enabled)?[PERSONAL_SCOPE].filter(s=>s===binding.scope):[PERSONAL_SCOPE];
+    const storedRole=settingsOf(id),canToggleReceiver=!receiverMutations.has(id)&&(role.enabled||storedRole?.enabled===true||canEnable)&&!row.derived;
+    const active=eligible(agent)&&attachments.has(id);
+    return {sessionId:id,exists:true,workspaceId:row.workspaceId,workspaceTitle:row.workspaceTitle,archived:row.archived,preset:row.preset,
+      source,globalHistory:historyPolicy.read(),
+      receiver:{enabled:role.enabled,storedEnabled:storedRole?.enabled===true,scope:role.scope,defaulted:role.defaulted,allowedScopes:receiverAllowed,active,
+        search:active?nativeSearchAccess(agent):null},
+      canToggleSource:false,canToggleReceiver,
+      reason:row.archived?'会话已归档，不能执行助手；是否可被检索由全局历史授权和宿主可用性决定。':row.derived?'派生或子会话不能启用此功能。':!canEnable&&!role.enabled?'请打开空闲的有效会话后启用助手。':undefined};
+  }
+
+  // A global authorization change must not detach memory or interrupt writes;
+  // it independently registers/unregisters only history declarations.
+  function refreshHistoryTool(attachment){
+    const state=historyPolicy.read();
+    if(attachment.historyDispose&&attachment.historyEpoch===state.revision&&state.enabled)return;
+    if(attachment.historyDispose){try{void attachment.historyDispose()}catch(error){logError(root,'unregistering history tool',error)}}
+    attachment.historyDispose=null;attachment.historyEpoch=null;
+    const {agent,scope,scopedTools,currentScope}=attachment;
+    if(!state.enabled||!eligible(agent)||attachments.get(String(agent.id))!==attachment||!root.get?.('sessionQuery')||!root.get?.('workspaceRegistry'))return;
+    const epoch=state.revision;
+    const guard=()=>currentScope()&&historyPolicy.matches(epoch);
+    const tool=historyTool(historyAccess,agent,scope,guard);
+    try{
+      attachment.historyDispose=scopedTools.register({...tool,execute(args,exec){
+        if(exec?.agent!==agent||!guard()||!ownerTurn(agent))throw Error('History unavailable outside the authorized owner turn.');
+        return Promise.resolve(tool.execute(args,exec)).then(value=>{
+          if(exec.agent!==agent||!guard()||!ownerTurn(agent))throw Error('History access changed during this request.');
+          return value;
+        });
+      }});
+      attachment.historyEpoch=epoch;
+    }catch(error){logError(root,'registering authorized history tool',error);}
+  }
+
+  function detach(sessionId,agent) {
+    const current = attachments.get(sessionId);
+    if (!current || (agent&&current.agent!==agent)) return;
+    attachments.delete(sessionId);
+    if(current.historyDispose)try{void current.historyDispose()}catch(error){logError(root,'unregistering history tool',error)}
+    for (const dispose of current.disposers.reverse()) {
+      try {
+        void dispose();
+      } catch (error) {
+        logError(root, `disposing session ${sessionId}`, error);
+      }
+    }
+  }
+
+  function attach(agent, binding) {
+    if(!eligible(agent))return;
+    const sessionId = String(agent.id);
+    const current=attachments.get(sessionId),preset=presetOf(agent),role=roleOf(sessionId,preset);
+    // Cordis contextual services are freshly traced proxies on each read.
+    // RC.5 captures a ToolStep before agent/pre-step, and dispatch admits only
+    // the exact captured definitions. Never replace unchanged contributions
+    // or the continuing owner gate just because those proxy identities differ.
+    // Genuine agent/preset/scope/receiver-epoch changes still detach through
+    // the lifecycle hooks and mutation fence.
+    if(current?.agent===agent&&current.scope===binding.scope&&current.epoch===role.epoch&&current.preset===preset){refreshHistoryTool(current);return;}
+    const scopedTools=agent.ctx?.tools??agent.ctx?.get?.('tools');
+    const scopedPrompt=agent.ctx?.systemPrompt??agent.ctx?.get?.('systemPrompt');
+    detach(sessionId);
+    if (!scopedTools?.register || !scopedPrompt?.section) {
+      logError(root, `agent ${sessionId} has no scoped tools/systemPrompt`, new Error('service unavailable'));
+      return;
+    }
+
+    const scope = binding.scope;
+    let cachedTurn;
+    let cachedSearchAvailable;
+    let cachedText;
+    const tools = buildScopedMemoryTools({ctx: root, engine, scope, agent});
+    const attachment={agent,scope,epoch:role.epoch,fromSeq:role.fromSeq,preset,scopedTools,disposers:[],gate:null,currentScope:null,historyDispose:null,historyEpoch:null};
+    const currentScope=()=>{
+      const currentRole=roleOf(sessionId,presetOf(agent));
+      const open=turnBoundary(root,agent.session)?.openTurnStartSeq;
+      return attachments.get(sessionId)===attachment&&eligible(agent)&&bindingOf(sessionId)?.scope===scope&&
+        currentRole.epoch===attachment.epoch&&presetOf(agent)===attachment.preset&&(open==null||open>=attachment.fromSeq);
+    };
+    const gate={turn:null,allowed:false};
+    const hostRefresh=typeof scopedPrompt.context==='function';
+    const disposers=tools.map(tool=>scopedTools.register({...tool,execute(args,exec){
+      if(exec?.agent!==agent||!currentScope()||!ownerTurn(agent))throw Error('Memory unavailable outside the bound owner turn.');
+      return Promise.resolve(tool.execute(args,exec)).then(value=>{
+        if(exec.agent!==agent||!currentScope()||!ownerTurn(agent))throw Error('Memory access changed during this request.');
+        return value;
+      });
+    }}));
+    disposers.push((hostRefresh?scopedPrompt.context.bind(scopedPrompt):scopedPrompt.section.bind(scopedPrompt))({
+      required:true,
+      name: 'et-memory',
+      order: 900,
+      text: context => {
+        if(context?.scope&&context.scope!==agent)return '';
+        if(!currentScope()||!(hostRefresh?gate.allowed:ownerTurn(agent)))return '';
+        const open=turnBoundary(root,agent.session)?.openTurnStartSeq;
+        if(open!=null&&open<attachment.fromSeq)return '';
+        const boundary = turnBoundary(root, agent.session);
+        const turn = boundary?.lastTurn ?? -1;
+        const searchAvailable=nativeSearchAccess(agent,context?.toolStep).memory;
+        if (cachedTurn !== turn || cachedSearchAvailable !== searchAvailable) {
+          cachedTurn = turn;
+          cachedSearchAvailable = searchAvailable;
+          cachedText = engine.promptForScopeSync(scope, {
+            maxChars: Number.isFinite(config.injectionChars) ? config.injectionChars : DEFAULT_CONFIG.injectionChars,
+            searchAvailable,
+          }).text;
+        }
+        return cachedText ?? '';
+      },
+      interpolate: false,
+    }));
+    Object.assign(attachment,{disposers,gate,currentScope});
+    attachments.set(sessionId,attachment);refreshHistoryTool(attachment);
+  }
+
+  async function consider(agent) {
+    const sessionId=String(agent.id);
+    if(!liveOwnerSession(agent)||receiverMutations.has(sessionId)){detach(sessionId,agent);return;}
+    const preset=presetOf(agent);
+    if(!preset){detach(sessionId,agent);return;}
+    let binding=bindingOf(sessionId);
+    // A native Xiaozi Session has a default source scope independently of
+    // the receiver switch. Do not create a binding for source-only ordinary DSH.
+    if(!binding&&preset===XIAOZI_PRESET&&config.presetBindings.includes(XIAOZI_PRESET)){
+      const inflight=pendingBindings.get(agent);
+      if(inflight)return inflight;
+      // Install guarded declarations before the async default binding write:
+      // RC.5 may capture a ToolStep immediately after selecting a preset.
+      if(eligible(agent))attach(agent,{scope:PERSONAL_SCOPE});
+      const pending=engine.bindSession(sessionId,PERSONAL_SCOPE,{source:'preset'}).then(b=>{
+        if(eligible(agent))attach(agent,b);else detach(sessionId,agent);
+      }).catch(error=>{detach(sessionId,agent);throw error;}).finally(()=>{pendingBindings.delete(agent);pendingBindingJobs.delete(pending)});
+      pendingBindings.set(agent,pending);pendingBindingJobs.add(pending);await pending;
+      binding=bindingOf(sessionId);
+    }
+    if(binding&&eligible(agent))attach(agent,binding);else detach(sessionId,agent);
+  }
+
+  function enqueueEvent(work, label) {
+    // Calls are chained per session so a user/message directive is durably queued
+    // before a fast turn/end can settle it.
+    const key = work.sessionId;
+    const previous = eventChains.get(key) ?? Promise.resolve();
+    const next = previous.then(work.run).catch((error) => {
+      logError(root, label, error);
+    }).finally(() => {
+      if (eventChains.get(key) === next) eventChains.delete(key);
+    });
+    eventChains.set(key, next);
+  }
+
+  async function resolveWrite(write,snap){
+    const sessionId=write.source?.sessionId, current=root.agents.get(sessionId);
+    // A newer live composition must also agree. Disposed/reopened owners
+    // are allowed to settle a proven successful old turn.
+    const role=roleOf(sessionId,recordedPreset(snap.session,snap.events));
+    const scopeAllowed=!receiverMutations.has(sessionId)&&role.enabled&&role.scope===write.scope&&bindingOf(sessionId)?.scope===write.scope&&
+      hasScope(sessionId,write.scope)&&receiverHeaderAllowed(snap.session)&&(!current||eligible(current));
+    const decision=scopeAllowed?writeEvidence(snap.session,snap.events,write,role):'discard';
+    if(decision==='complete')await engine.completeWrite(write.id);
+    else if(decision==='discard')await engine.discardWrite(write.id);
+  }
+
+  async function settleTurn(session,turn) {
+    const sessionId=String(session.id);
+    const newest=root.agents.get(sessionId)?.session??session;
+    const snap={session:newest.header,events:newest.snapshotEvents()};
+    for(const write of await engine.listWrites({state:'queued'})){
+      if(write.source?.sessionId===sessionId&&write.source.turn===turn)await resolveWrite(write,snap);
+    }
+  }
+
+  async function reconcileQueued() {
+    const query = root.get?.('sessionQuery');
+    for (const write of await engine.listWrites({state:'queued'})) {
+      const sessionId=write.source?.sessionId;
+      if(!sessionId||!Number.isInteger(write.source.turn))continue;
+      // Serialize cold recovery with writes or cancellation from the same
+      // Session; never re-scan other user messages to invent new writes.
+      enqueueEvent({sessionId,run:async()=>{
+        const queued=(await engine.listWrites({state:'queued'})).find(x=>x.id===write.id);
+        if(!queued)return;
+        const live=root.agents.get(sessionId)?.session;
+        const snap=live?{session:live.header,events:live.snapshotEvents()}:await query?.readSession?.(sessionId);
+        if(snap)await resolveWrite(queued,snap);
+      }},'reconciling queued memory');
+    }
+  }
+
+  // RC.5 assembles system sections BEFORE the first user/message is appended.
+  // Read the trusted inbox source at pre-step; required runtime context is then
+  // refreshed by DSH before dispatch. Never borrow the previous turn's owner.
+  root.on('agent/pre-step',async ({agent,messages,turn,step},next)=>{
+    const sessionId=String(agent.id),preset=presetOf(agent),role=roleOf(sessionId,preset);
+    if(!eligible(agent)){
+      const wasAttached=attachments.get(sessionId)?.agent===agent;
+      detach(sessionId,agent);
+      // A state transition or an unavailable enabled receiver may not slip
+      // a private request through without its exact scope/owner gate.
+      if(receiverMutations.has(sessionId)||role.enabled)return {kind:'reject'};
+      const previouslyPrivate=!!settingsOf(sessionId)?.everEnabled||
+        (!!bindingOf(sessionId)||!preset)&&nativePrivateHistory(agent.session?.header,agent.session?.snapshotEvents());
+      if(!preset&&(wasAttached||previouslyPrivate))return {kind:'reject'};
+      // Switching OFF cannot erase previously admitted private content from
+      // native logs. Allow native owner turns, but never hand that old context
+      // to a guest or a new autonomous turn under the disabled receiver.
+      if(previouslyPrivate){
+        const human=messages.filter(m=>m.source?.kind==='user');
+        if(!(human.length?human.every(ownerUser):step>1&&ownerTurn(agent)))return {kind:'reject'};
+      }
+      return next();
+    }
+    await consider(agent);
+    const binding=attachments.get(sessionId);
+    if(!binding?.currentScope())return {kind:'reject'};
+    const human=messages.filter(m=>m.source?.kind==='user');
+    const continuing=step>1&&binding.gate.turn===turn&&binding.gate.allowed;
+    binding.gate.allowed=human.length?human.every(ownerUser):continuing;
+    binding.gate.turn=turn;
+    // Both native Xiaozi and the explicitly enabled overlay keep the same
+    // owner turn gate; ordinary source-only sessions remain native.
+    return binding.gate.allowed?next():{kind:'reject'};
+  });
+  root.on('agent/created', ({agent}) => {
+    // This is a serial creation hook. Awaiting the binding and scoped
+    // registration keeps the first user message from racing ahead of them.
+    return consider(agent).catch((error) => logError(root, `binding agent ${agent.id}`, error));
+  });
+  root.on('agent-preset/selected', (sessionId, preset) => {
+    // Native preset changes recompose scoped declarations. Old closures and
+    // pending writes are invalid even if an explicitly enabled receiver
+    // remains ON for the newly selected preset.
+    detach(String(sessionId));
+    enqueueEvent({sessionId:String(sessionId),run:()=>discardQueued(String(sessionId))},'discarding queued writes after preset change');
+    const agent = root.agents.get(sessionId);
+    if (agent) void consider(agent).catch((error) => logError(root, `preset binding ${agent.id}`, error));
+  });
+  root.on('agent/disposed', ({agent}) => {
+    detach(String(agent.id),agent);
+  });
+
+  root.on('session/event', (session, event) => {
+    const sessionId = String(session.id);
+    const bound=attachments.get(sessionId);
+    if(!bound||bound.agent?.session!==session||!eligible(bound.agent))return;
+    if (event.type === 'user/message') {
+      if (!bound.currentScope()||!ownerUser(event.data)) return;
+      const text = messageText(event.data);
+      const directive = learnUserStatement(text);
+      if (!directive) return;
+      const boundary = turnBoundary(root, session);
+      if(!boundary||boundary.openTurnStartSeq===null||boundary.openTurnStartSeq<bound.fromSeq)return;
+      enqueueEvent({
+        sessionId,
+        run: async () => {
+          if(!bound.currentScope())return;
+          let workspaceId;
+          try{const groups=registry()?.list().filter(w=>w.sessionIds.includes(sessionId));if(groups?.length===1)workspaceId=groups[0].id;}catch{}
+          await engine.queueWrite({
+            scope: bound.scope,
+            kind: directive.kind,
+            text: directive.text,
+            source: {
+              kind: 'user', sessionId, seq: event.seq, turn: boundary.lastTurn, ...(workspaceId?{workspaceId}:{}),
+              quote:text,rule:directive.rule,receiverEpoch:bound.epoch,receiverPreset:bound.preset,
+              ...(Number.isSafeInteger(event.time)?{observedAt:event.time}:{}),
+            },
+            idempotencyKey: `${sessionId}:${event.seq}:directive`,
+          });
+        },
+      }, `queueing directive in ${sessionId}`);
+      return;
+    }
+    if (event.type === 'turn/end') {
+      bound.gate.allowed=false;
+      enqueueEvent({
+        sessionId,
+        run: async () => settleTurn(session, event.data.turn),
+      }, `settling turn in ${sessionId}`);
+    }
+  });
+
+  for (const agent of root.agents.list()) {
+    try {
+      await consider(agent);
+    } catch (error) {
+      logError(root, `binding existing agent ${agent.id}`, error);
+    }
+  }
+
+  const commands = root.get?.('commands');
+  if (commands?.register) {
+    root.effect(() => commands.register(createMemoryCommand({
+      engine,
+      bindFromSettings,
+      canUse: agent => eligible(agent) && attachments.get(String(agent.id))?.currentScope() &&
+        root.get?.('invocation')?.peer?.principal?.kind === 'owner',
+      reportError(error) {
+        logError(root, 'memory command failed', error);
+        return errorText(error);
+      },
+    })));
+  }
+
+  // The graphical manager is optional. It arrives only through DSH's existing
+  // authenticated Connection RPC facility, never through an unauthenticated
+  // localhost endpoint. The handler itself checks the owner principal.
+  if (typeof root.inject === 'function') {
+    root.inject(['connection'], (connectionCtx) => {
+      connectionCtx.effect(() => connectionCtx.connection.rpc.handle(
+        MEMORY_RPC_CHANNEL,
+        createMemoryAdmin({engine,historyAccess,organizer,bindScope:bindFromSettings,sessionCatalog,sessionControls,setReceiver,historyPolicy,chatTools,migration:()=>migrationView(domain),dismissMigration:()=>dismissMigration(domain),assistantRequired:id=>{const a=root.agents.get(id);return a?roleOf(id,presetOf(a)).enabled:settingsOf(id)?.enabled===true;}}),
+      ));
+    });
+  }
+
+  root.effect(() => async () => {
+    disposed = true;
+    await historyPolicy.close();
+    for (const sessionId of [...attachments.keys()]) detach(sessionId);
+    await Promise.allSettled([...controlQueues.values()].concat([...pendingBindingJobs,...eventChains.values()]));
+    await chatTools.close?.();
+    await organizer.close();
+    await policyDomain?.close();
+    await domain.close();
+  });
+
+  // Recovery uses the durable Session log to decide whether a queued directive
+  // belongs to a completed turn. It is best-effort and never changes visibility
+  // of a queued write.
+  void reconcileQueued().catch((error) => logError(root, 'reconciling queued memory', error));
+}
