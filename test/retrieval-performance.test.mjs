@@ -41,8 +41,6 @@ test('public tool ranks original, quotes one visible message, bounds excerpts, m
   assert.equal(results[0].seq,1);assert.ok(results[0].excerpt.includes(original));assert.ok(results.every(h=>h.excerpt.length<=248));
   assert.doesNotMatch(JSON.stringify(results),/不允许出现|314159/);assert.match(note,/answer now/u);
   assert.equal((await f.search('之前聊过的栈桥浮签，序列号是什么？请说明依据。')).results[0].sessionId,'older');
-  // No history match from combining separate messages. Equal-width
-  // identifiers still yield the source's ORIGINAL form as evidence.
   assert.deepEqual((await f.search('栈桥浮签 黄尾786')).results,[]);
   const body='𠮷㍿'.repeat(80)+'目标铭牌 ＡＺ３２。';
   assert.ok(historyMatch(prepareHistoryMatch('目标铭牌 AZ32'),body).excerpt.includes('ＡＺ３２'));

@@ -5,9 +5,6 @@ const LIMIT=60;
 const clip=(value,max=180)=>typeof value==='string'?Array.from(value).slice(0,max).join(''):'';
 const validId=id=>typeof id==='string'&&/^[a-zA-Z0-9_-]{1,160}$/u.test(id);
 
-// The RC.5 native Session list uses live metadata projections or persisted
-// summary caches, not readSurface/readSession/readTitle or content search.
-// List rows are discovery hints, NEVER the authority for granting/reading.
 export function createSessionCatalog({controller,workspace,agentFor,presetOf,liveMetadata,titleOf,privateScopeOf}){
  function snapshot(){
   try{
@@ -41,8 +38,6 @@ export function createSessionCatalog({controller,workspace,agentFor,presetOf,liv
   const m=membership(snap,id),p=r.projections?.values??{};
   const cachedPreset=typeof p.agentPreset==='string'&&p.agentPreset?p.agentPreset:null;
   const live=liveRole(id);
-  // When a live composition exists, the recorded header/cached projection
-  // must not substitute for its effective preset.
   const preset=r.agentAvailable?live:cachedPreset;
   const derived=!!r.parentSessionId||!!r.parentSession||!!r.origin||r.isSeeded===true||!!r.delegationDepth;
   const role=derived?'derived':preset===XIAOZI_PRESET?'xiaozi':preset?'ordinary':'unknown';
@@ -69,8 +64,6 @@ export function createSessionCatalog({controller,workspace,agentFor,presetOf,liv
   catch{signal?.throwIfAborted();fail('UNAVAILABLE','无法读取宿主会话列表；可手动填写 ID，授权时仍由宿主核查。')}
   signal?.throwIfAborted();
   if(!Array.isArray(result?.items))fail('UNAVAILABLE','原生会话列表格式不可用。');
-  // Take the membership snapshot after native listing improves freshness when
-  // workspace or archive state changes while the metadata call is in flight.
   const snap=snapshot();
   if(!snap)fail('UNAVAILABLE','无法核实宿主工作区或归档状态；请刷新。');
   const rows=[],seen=new Set();
@@ -84,8 +77,6 @@ export function createSessionCatalog({controller,workspace,agentFor,presetOf,liv
  async function metadataOne(id,signal){
   if(!validId(id))fail('INVALID_INPUT','请输入有效的会话 ID。');
   signal?.throwIfAborted();
-  // Public native metadata projection for a known live Session; no log read
-  // or agent activation. Without this optional seam use the visible list.
   const agent=agentFor?.(id);
   if(agent?.session?.header?.id===id&&typeof liveMetadata==='function'){
    try{

@@ -27,8 +27,6 @@ export function compileInjection(records, {
     const parts=[[],[]],ids=[];let used=header.length;
     const add=r=>{
       const k=Number(r.kind==='instruction');
-      // Inspect serialized lines only when they can plausibly fit. A long
-      // record never forces us to allocate an unbounded combined prompt.
       if(used+reserve+r.text.length>budget)return;
       const line=renderedLine(r),extra=parts[k].length?1:labels[k].length+1+(parts[1-k].length?2:0);
       if(used+extra+line.length+reserve>budget)return;

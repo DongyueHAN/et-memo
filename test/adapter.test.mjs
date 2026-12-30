@@ -154,8 +154,6 @@ test('contextual service proxies must not replace a native ToolStep declaration 
   try {
     for(const preset of ['standard','vox-companion']){
       const {agent,registrations}=h.addAgent('proxy-'+preset,preset);
-      // Cordis returns a new contextual proxy from each service property read,
-      // even though the underlying tool/prompt service has not changed.
       for(const name of ['tools','systemPrompt']){
         const service=agent.ctx[name];
         Object.defineProperty(agent.ctx,name,{get:()=>new Proxy(service,{})});
@@ -167,7 +165,6 @@ test('contextual service proxies must not replace a native ToolStep declaration 
       }
       const declared=tool(registrations,'vox_memory_search'),section=registrations.prompts[0];
       assert.ok(declared);
-      // Native RC.5 captures the definition before running agent/pre-step.
       let admitted=0;
       await h.emit('agent/pre-step',{agent,messages:[{source:{kind:'user'}}],turn:1,step:1},()=>{admitted++});
       assert.equal(admitted,1);
@@ -223,7 +220,6 @@ test('a directive is queued, committed only after a successful turn, and visible
   assert.equal([...h.tables.records.entries()].length, 1);
   assert.equal(promptOf(first.registrations).includes('我不吃香菜'), false, 'the current turn snapshot is stable');
 
-  // A new turn recompiles the section.
   h.startTurn(first.agent, '换一个问题', 2);
   assert.equal(promptOf(first.registrations).includes('我不吃香菜'), true);
   await h.endTurn(first.agent, 2);
@@ -313,8 +309,6 @@ test('standard creation → selected Xiaozi: first turn writes, restored header 
  const a=h.addAgent('switched','standard');await h.created(a.agent);
  assert.equal(a.registrations.tools.length,0);
  await h.select(a.agent,'vox-companion');
- // Native selection hook does not await storage; guarded declarations must
- // already exist, and pre-step waits for the durable scope.
  assert.ok(tool(a.registrations,'vox_memory_search'));
  let served=0;await h.emit('agent/pre-step',{agent:a.agent,messages:[{source:{kind:'user'}}],turn:1,step:1},()=>{served++});assert.equal(served,1);
  h.startTurn(a.agent,'记住：合成样本甲');await h.endTurn(a.agent);
@@ -416,7 +410,6 @@ test('ordinary source-only grant never creates receiver binding/tools; native Xi
  h.root.get=n=>n==='workspaceRegistry'?ws:get(n);
  const x=h.addAgent('x-native-off','vox-companion'),o=h.addAgent('ordinary-source','standard');
  await h.start();
- // Simulate legacy/source permission rows separately from receiver settings.
  await h.tables.grants.put('fixture',{scope:'personal',sourceId:o.agent.id,workspace:null,cwd:null,grantedAt:1});
  assert.equal(o.registrations.tools.length,0);assert.equal(h.tables.bindings.get(o.agent.id),undefined);
  h.startTurn(o.agent,'记住：source-only 不学习');await h.endTurn(o.agent);assert.equal(h.tables.records.size,0);
@@ -515,10 +508,8 @@ test('global history actual adapter: cross-workspace ordinary/native/archived, c
   for(const id of ['not-visible','deleted','derived','private-unknown','private-hidden','guest-event']){const no=await execute(first,'合成全局标记',id);assert.equal(no.results.length,0,id)}
   assert.equal((await execute(first,'隐藏密文')).results.length,0);
   assert.equal(reads.some(([op,id])=>op==='surface'&&['not-visible','deleted','derived','private-unknown','private-hidden'].includes(id)),false);
-  // Catalog ban changes after a cached read: no stale excerpt may escape.
   logs.get('ordinary-fresh').listed=false;assert.equal((await execute(first,'合成全局标记','ordinary-fresh')).results.length,0);
   logs.get('ordinary-fresh').listed=true;
-  // Start a truly uncached body read, then request OFF before it returns.
   const pending=new Promise(ok=>entered=ok);deferSource='cross-workspace';const inflight=execute(first,'cross-workspace','cross-workspace');await pending;
   const off=global(false);await off;assert.equal(tool(a.registrations,'vox_history_search'),undefined);release();await assert.rejects(inflight,/History|HISTORY|权限已变化/);
   await assert.rejects(async()=>execute(first,'合成全局标记','archive'));

@@ -15,8 +15,6 @@ const scopeMatches=(scope,group)=>scope==='personal'||group!==null&&scope==='wor
 const MAX_SEARCH=24, MAX_HITS=8;
 function grouping(ws,id,{source=false}={}){
   if(!ws?.list||!Array.isArray(ws.archivedSessionIds))fail('HISTORY_DENIED','无法核实 DSH 工作区和归档状态；未授权。');
-  // RC.5 archiving hides a Session from grouping surfaces but retains its
-  // verified membership. An archived source may be read, never a receiver.
   if(!source&&ws.archivedSessionIds.includes(id))fail('HISTORY_DENIED','已归档的小紫会话不能执行历史读取。');
   const groups=ws.list().filter(w=>w.sessionIds.includes(id));
   if(groups.length>1)fail('HISTORY_DENIED','无法核实唯一的原工作区；未授权。');
@@ -52,17 +50,10 @@ function textBlocks(content){
   return Array.isArray(content)?content.filter(x=>x?.type==='text'&&visible(x)&&typeof x.text==='string').map(x=>x.text).join(' ')
     :typeof content==='string'?content:'';
 }
-// No positive trigger phrase. Only a current owner's explicit request not
-// to consult history (or a direct "do not search" in this context) denies it.
-// A formatting request such as "不要用表格", quotation or natural question
-// must not disable a previously authorized source.
 function refusesHistory(text){
   return /(?:不要|不用|无需|不必|别|禁止|不许|请勿)(?:再|去|使用|调用|主动|帮我)?(?:查找?|搜索|搜|检索|读取|查看|回顾|回忆|翻阅|参考|看)(?:.{0,12}(?:历史|会话|对话|聊天|之前|以前|上次)|(?=[，。！？；,;.!?\s]|$))|(?:不要|不用|无需|别|禁止|不许|请勿)(?:再)?(?:使用|参考|调用|依赖)(?:.{0,8})(?:历史|聊天记录|会话记录|之前的对话)|(?:do not|don't|never|no need to|please avoid)\s+(?:look up|search|recall|read|check|consult|use|reference)(?:.{0,24}(?:history|chat|session|previous|past conversation)|(?=[,.!?;\s]*$))/iu.test(text);
 }
 
-// A direct follow-up may refer to the immediately preceding owner's single
-// short statement. Never resolve pronouns across an assistant turn, hidden
-// boundary or another speaker; repetition of a value alone is not a link.
 function explicitFollowup(body,prior){
   return !!prior&&body.length<=248&&/^(?:更正|修正|纠正|补充)(?:上一条|前一条|刚才那条|上一项)(?:消息|记录)?(?:[，,。；;：:\s]|$)/u.test(body);
 }
@@ -77,16 +68,11 @@ export function createHistoryAccess({grants,query,workspace,clock=Date.now,prese
   let serial=Promise.resolve();
   const pending=new Map();
   function serialize(fn){const work=serial.then(fn);serial=work.catch(()=>{});return work}
-  // Close the permission synchronously when a mutation is requested, before
-  // storage awaits. A fresh random revision defeats same-millisecond races.
   async function mutate(scope,id,fn){
     const k=key(scope,id),token=Symbol();pending.set(k,{token,id});
     try{return await serialize(fn)}
     finally{if(pending.get(k)?.token===token)pending.delete(k)}
   }
-  // A prior explicit OFF is a session-level conservative veto of implicit
-  // defaults after blank scope rebinding. Explicit ON rows in other scopes
-  // remain independent, but a new default never silently widens access.
   function vetoDefault(id){
     for(const [,g] of grants.entries())if(g.sourceId===id&&!enabled(g))return true;
     for(const p of pending.values())if(p.id===id)return true;
@@ -105,8 +91,6 @@ export function createHistoryAccess({grants,query,workspace,clock=Date.now,prese
     let claimed;
     try{claimed=privateScopeOf?privateScopeOf(id,observation):ordinary?null:binding??undefined}
     catch{claimed=undefined}
-    // Native current Xiaozi (or a source with prior native private turns)
-    // must prove its established scope independently of any manual grant.
     if(!ordinary||preset===XIAOZI_PRESET){
       if(typeof claimed!=='string'||claimed!==binding)
         fail('HISTORY_DENIED','无法核实小紫会话原有的记忆作用域；未授权。');
@@ -144,9 +128,6 @@ export function createHistoryAccess({grants,query,workspace,clock=Date.now,prese
       }finally{observation[Symbol.dispose]()}
     });
   }
-  // A just-created live Agent can have a real Session ID before a cold
-  // persistence handle exists. Authorize only a verified owner Session from
-  // the host, not an ID or a UI assertion. Reads STILL use sessionQuery.
   async function allowCurrent(scope,agent,signal){
     assertScope(scope);const id=agent?.id;inputId(id);
     return mutate(scope,id,async()=>{
@@ -157,14 +138,12 @@ export function createHistoryAccess({grants,query,workspace,clock=Date.now,prese
         if(agent.session!==session||session?.header?.id!==id||!ownerSource(session.header)||
           presetOf(agent)!==observationPreset(obs,id))
           fail('HISTORY_DENIED','无法核实当前原生会话身份或模式，未授权。');
-        const group=grouping(registry(),id); // archived/ambiguous receiver is not activatable
+        const group=grouping(registry(),id);
         if(!scopeMatches(scope,group))fail('HISTORY_DENIED','当前会话不属于所选记忆范围。');
         return {group,cwd:h.cwd??null};
       };
       let obs,owned=false;
       try{
-        // Compatibility for hosts without a live inheritance proof: use
-        // their public verified observation, never assume zero by default.
         if(session?.inheritedEventCount===0&&typeof session.snapshotEvents==='function')
           obs={header:session.header,events:session.snapshotEvents(),inheritedEventCount:0};
         else {obs=await observeSource(query(),id,signal);owned=true}
@@ -180,8 +159,6 @@ export function createHistoryAccess({grants,query,workspace,clock=Date.now,prese
     assertScope(scope);inputId(id);signal?.throwIfAborted();
     return mutate(scope,id,async()=>{
       const old=row(scope,id);
-      // A tombstone is needed even for a default source not pinned yet. Never
-      // query the source's contents merely to turn its permission off.
       const grant=fresh(scope,id,old?.workspace??null,old?.cwd??null,'manual',false);
       await grants.put(key(scope,id),grant);return grant;
     });
@@ -219,8 +196,6 @@ export function createHistoryAccess({grants,query,workspace,clock=Date.now,prese
       }catch{signal?.throwIfAborted();return null}
     });
   }
-  /** Metadata hints for owner UI, NOT authorization. Exact observations and
-   * live receiver checks are still required to consume each presented grant. */
   function statusFor(id,metadata={},binding){
     const knownBinding=binding??bindingOf(id);
     const b=typeof knownBinding==='string'?knownBinding:knownBinding?.scope??null;
@@ -245,13 +220,10 @@ export function createHistoryAccess({grants,query,workspace,clock=Date.now,prese
     if(!enabled(g)||g.scope!==scope||g.sourceId===agent.id||mode(g)==='default'&&vetoDefault(g.sourceId))return false;
     try{
       if(!receiverOf(agent))return false;
-      const ws=registry();grouping(ws,agent.id); // validates availability, not a same-workspace requirement
+      const ws=registry();grouping(ws,agent.id);
       return grouping(ws,g.sourceId,{source:true})===g.workspace&&scopeMatches(scope,g.workspace);
     }catch{return false}
   }
-  // A global opt-in grants no access to a raw path or arbitrary pasted ID.
-  // The owner-visible native Session catalog is the candidate set; observation
-  // and visible-source checks remain authoritative before/after each read.
   function globalHint(row){
     return !!row&&validId(row.id)&&row.exists===true&&!row.derived&&row.membershipKnown!==false&&
       row.privateUnknown!==true&&!row.hidden&&!row.private&&row.formatStatus!=='migration-required'&&
@@ -269,7 +241,6 @@ export function createHistoryAccess({grants,query,workspace,clock=Date.now,prese
       for(const item of items){
         if(!validId(item?.id))continue;
         if(map.has(item.id)||duplicates.has(item.id)){map.delete(item.id);duplicates.add(item.id);continue;}
-        // Do not silently repair an ambiguous duplicate by using one copy.
         map.set(item.id,item);
       }
       for(const [id,item]of map)if(!globalHint(item)||id===agent.id)map.delete(id);
@@ -288,7 +259,6 @@ export function createHistoryAccess({grants,query,workspace,clock=Date.now,prese
         try{
           const workspace=grouping(registry(),m.id,{source:true});
           if(m.workspaceId!==undefined&&workspace!==(m.workspaceId??null))return [];
-          // This row is ephemeral; no grant/default binding is written.
           return [{scope,sourceId:m.id,workspace,cwd:m.cwd??null,enabled:true,mode:'global',grantVersion:epoch}];
         }catch{return []}
       });
@@ -311,9 +281,6 @@ export function createHistoryAccess({grants,query,workspace,clock=Date.now,prese
     }
     let bindings=[];try{bindings=await listBindings()}catch{signal?.throwIfAborted()}
     signal?.throwIfAborted();
-    // Build candidate hints in one pass. Running permitted()/vetoDefault()
-    // separately for every durable grant made discovery quadratic as the
-    // visible session list grew. This index NEVER authorizes a body read.
     const memberships=new Map(),ambiguous=Symbol('ambiguous');
     try{
       const ws=registry();if(!receiverOf(agent)||!Array.isArray(ws?.archivedSessionIds)||ws.archivedSessionIds.includes(agent.id))return [];
@@ -344,9 +311,6 @@ export function createHistoryAccess({grants,query,workspace,clock=Date.now,prese
     }
     return found;
   }
-  // Tiny receiver/owner-turn cache of bounded, source-attributed result
-  // snippets. No raw log, full transcript, persistent second database or
-  // cross-turn result reuse. Cursors come from two public RC.5 snapshots.
   const turns=new WeakMap();
   const order=(a,b)=>b.score-a.score||b.time-a.time||b.seq-a.seq||a.sessionId.localeCompare(b.sessionId);
   async function search(agent,scope,args,signal,stillBound){
@@ -402,8 +366,6 @@ export function createHistoryAccess({grants,query,workspace,clock=Date.now,prese
         let view;t=performance.now();stats.surfaces++;
         try{view=await query().readSurface(g.sourceId)}catch{signal?.throwIfAborted();continue}
         finally{stats.surfaceMs+=performance.now()-t}
-        // Synthetic/older host without both cursor APIs gets no cache. Do
-        // not expose a stale surface when the source changed between cuts.
         if(!guard()||view?.session?.id!==g.sourceId||!ownerSource(view.session)||(view.session.cwd??null)!==g.cwd||view.inheritedEventCount!==0||!Array.isArray(view.events))continue;
         if(cacheable&&Number.isSafeInteger(view.capturedThroughSeq)&&view.capturedThroughSeq!==cursor)continue;
         const hits=[];let owner=false,prior=null;t=performance.now();
@@ -424,9 +386,6 @@ export function createHistoryAccess({grants,query,workspace,clock=Date.now,prese
           const previous=prior;
           prior=null;
           const m=historyMatch(plan,body);
-          // Only the direct, immediately preceding owner message can supply
-          // contextual evidence. Same-source access and cursor checks below
-          // still fence these results; each excerpt has its own exact seq.
           if(!m){
             if(isUser&&explicitFollowup(body,previous))push({sessionId:g.sourceId,seq:e.seq,time:e.time,role:'user',
               excerpt:body.slice(0,248),score:previous.score-1,contextOfSeq:previous.seq,contextKind:'explicit-followup'});
@@ -447,9 +406,6 @@ export function createHistoryAccess({grants,query,workspace,clock=Date.now,prese
         }
         if(hits.length)buckets.push({g,inspect,guard,cursor,hits});
       }
-      // The owner-visible catalog is rechecked AFTER all body reads and
-      // BEFORE final authoritative observations. No extra raw surfaces or
-      // third observation pass; the final native observation still fences.
       const latest=globalPolicy&&buckets.length?await globalMetadata(agent,signal,authorized):null;
       const finalGuard=b=>{
         if(!b.guard())return false;

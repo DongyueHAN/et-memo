@@ -1,8 +1,6 @@
 import {fail, assertText, revisionKey} from './model.js';
 import {SAFE_CONFLICT} from './organization-run.js';
 
-// Plan grammar intentionally cannot express file paths, tool calls, creation,
-// instructions or hard deletion. Every reference must name the exact snapshot version.
 function check(v,code,msg){if(!v)fail(code,msg)}
 function shape(v,msg){check(v,'PLAN_SHAPE',msg)}
 function keys(o,fields){shape(o&&typeof o==='object'&&!Array.isArray(o)&&Object.keys(o).sort().join(',')===fields.slice().sort().join(','),'Unknown or missing plan fields.')}
@@ -12,8 +10,6 @@ const relativeTime=/(?:本次|此次|这次|这回|上次|下次|当前|现在|�
 const same=(a,b)=>a.kind===b.kind&&a.text===b.text&&(!relativeTime.test(a.text)||a.validFrom===b.validFrom);
 const flatten=s=>s.normalize('NFKC').replace(/[\s。！？；，,.;!?]+/gu,'');
 function signature(text,pattern){return [...new Set(text.normalize('NFKC').match(pattern)??[])].sort().join('|')}
-// The model still decides semantic duplication. These high-precision guards
-// reject obvious mismatches, not pretend to be general language understanding.
 function compatible(a,b){
  if(same(a,b))return true;
  if((relativeTime.test(a.text)||relativeTime.test(b.text))&&a.validFrom!==b.validFrom)return false;
@@ -23,7 +19,6 @@ function compatible(a,b){
  if(signature(a.text,qualifier)!==signature(b.text,qualifier))return false;
  const explicit=text=>/^(.{1,80}?)(?:是|为|叫作|叫做|等于|=)([^。！？；;\n]{1,100})[。！？]?$/u.exec(text.trim());
  const x=explicit(a.text),y=explicit(b.text);
- // Explicit "entity/property = value" statements preserve both sides.
  if(x&&y&&(flatten(x[1])!==flatten(y[1])||flatten(x[2])!==flatten(y[2])))return false;
  const directPreference=text=>/^(我|我的(?:朋友|家人|同学|同事))(?:更|比较|最)?(喜欢|偏好|爱吃|习惯用|不喜欢|不吃|不喝)([^。！？；，,;\n]{1,100})[。！？]?$/u.exec(text.trim());
  const pa=directPreference(a.text),pb=directPreference(b.text);
@@ -35,9 +30,6 @@ function compatible(a,b){
 }
 function explicitSupersession(target,evidence){
  if(target.id===evidence.id||evidence.source?.kind!=='user')return null;
- // Require the owner explicitly names the old statement, followed by a
- // clear replacement/retraction marker. Merely mentioning a different
- // value, or an inference about what "now" means, is not permission.
  const old=target.text.trim().replace(/[。！？.!?]+$/u,'');
  for(const candidate of [evidence.source?.quote,evidence.text]){
    if(typeof candidate!=='string'||/假设|假如|如果|例如|比如|不用更正|不要更正|不必更正|未更正/u.test(candidate))continue;
@@ -52,12 +44,6 @@ function explicitSupersession(target,evidence){
  return null;
 }
 
-/**
- * Validate the whole provider proposal first. Mutation claims and read-only
- * conflict references are separate: a merge can retain A while a conflict
- * references A (or its removed duplicate). All references are resolved from
- * the immutable authorized snapshot, never from provider-created objects.
- */
 export function planBatch(snapshot,raw,at,{referenceSnapshot=snapshot}={}){
  keys(raw,['operations','unresolved']);
  shape(Array.isArray(raw.operations)&&Array.isArray(raw.unresolved)&&raw.operations.length+raw.unresolved.length<=64,'Invalid operation count.');
@@ -86,8 +72,6 @@ export function planBatch(snapshot,raw,at,{referenceSnapshot=snapshot}={}){
    check(text!==r.text&&(text===ev.text||text===ev.source?.quote),'PLAN_EVIDENCE','Correction must quote a different stored statement exactly.');
    return text;
  }
- // Phase 1: structural and referential validation. Never reserve "used" IDs
- // merely because they appear in an unresolved group.
  for(const op of raw.operations){
    shape(op&&typeof op==='object'&&!Array.isArray(op)&&typeof op.op==='string','Each operation must be an object with an op string.');
    if(op.op==='merge'){
@@ -115,9 +99,6 @@ export function planBatch(snapshot,raw,at,{referenceSnapshot=snapshot}={}){
    conflict(rs);
  }
 
- // Phase 2: safety guards. A conflict describing only non-identical members
- // of the same proposed merge would be erased by the merge; retain those
- // facts instead. Exact duplicates can safely stand for one another.
  function internalSemanticConflict(members){
    const ids=new Set(members.map(r=>r.id));
    return conflicts.some(rs=>{
@@ -136,9 +117,6 @@ export function planBatch(snapshot,raw,at,{referenceSnapshot=snapshot}={}){
    const explicit=explicitSupersession(u.target,u.evidence);
    if(!explicit||u.op==='correct'&&explicit!=='replace'){rejected.add(u);conflict([u.target,u.evidence]);}
  }
- // Explicit updates and the evidence supporting them must not settle a
- // simultaneously unresolved question. Propagate that guard independent of
- // model operation ordering. No retracted target can remain an orphan ref.
  let again=true;
  while(again){
    again=false;const mentioned=new Set(conflicts.flatMap(rs=>rs.map(r=>r.id)));
@@ -150,11 +128,6 @@ export function planBatch(snapshot,raw,at,{referenceSnapshot=snapshot}={}){
  }
  const safeUpdates=updates.filter(u=>!rejected.has(u));
 
- // Phase 3: one merge component per durable change. Start with model-approved
- // semantic groups. Supplement exact matches inside AND outside mixed
- // unresolved groups. Evidence and explicit update targets stay independent.
- // Joining components is allowed only if every member remains compatible and
- // no non-identical unresolved pair would be collapsed.
  const excluded=new Set([...evidenceClaims,...safeUpdates.map(u=>u.target.id)]);
  const componentOf=new Map();
  function assign(component){for(const r of component.members)componentOf.set(r.id,component);}
@@ -178,15 +151,10 @@ export function planBatch(snapshot,raw,at,{referenceSnapshot=snapshot}={}){
    const merged={keep:keep.keep,members,priority:keep.priority};assign(merged);return merged;
  }
  for(const group of exactGroups.values()){
-   // Two separate safe semantic components may have incompatible qualifiers
-   // elsewhere. Don't join those; preserve a visible unresolved relationship.
    for(let i=0;i<group.length;i++){
      for(let j=i+1;j<group.length;j++)join(componentOf.get(group[i].id),componentOf.get(group[j].id));
    }
  }
- // Map all read-only conflict references to active, real stored representatives.
- // Repeating refs/groups is harmless. A group can disappear only when the
- // entire original group was truly exact duplicates.
  const unresolved=[],seen=new Set();
  for(const rs of conflicts){
    const mapped=unique(rs.map(r=>componentOf.get(r.id)?.keep??r));
@@ -200,8 +168,6 @@ export function planBatch(snapshot,raw,at,{referenceSnapshot=snapshot}={}){
  }
  shape(unresolved.length<=64,'Too many distinct unresolved groups.');
 
- // Phase 4: materialize once per actual ID. All provenance uses real record
- // IDs/revisions, never transient short aliases returned by the provider.
  const add=(r,text,state,source)=>{
    const next={...r,revision:r.revision+1,state,text,validFrom:state==='active'?at:r.validFrom,validTo:state==='active'?null:at,updatedAt:at,source};
    const prev=state==='active'?{...r,validTo:at,state:'superseded'}:r;

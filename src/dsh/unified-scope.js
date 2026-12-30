@@ -1,18 +1,12 @@
 import {isDeepStrictEqual} from 'node:util';
 import {PERSONAL_SCOPE as U,assertScope,stableId} from '../core/model.js';
 
-// The host performs compatible schema opening, not semantic data migration.
-// Run this once before exposing RPC, prompts or tools. All ordinary row IDs,
-// revision keys and references are already domain-global. Never coalesce by text.
 const KEY='unified-v6';
 export const grantKey=(scope,id)=>stableId('grant',JSON.stringify([scope,id]));
 const isOn=g=>g&&g.enabled!==false;
 const normalized=r=>r.scope===U?r:{...r,originScope:r.originScope??assertScope(r.scope),scope:U};
 
 function mergeGrants(rows){
-  // Retain only the original permission metadata, not session content. On a
-  // replay after putting the canonical row but before deleting old rows, the
-  // row's originGrants contain the exact old inputs, including an old personal row.
   const originals=new Map();
   for(const g of rows.flatMap(x=>x.originGrants??[x])){
     assertScope(g.scope);
@@ -24,7 +18,6 @@ function mergeGrants(rows){
   const order=[...old].sort((a,b)=>Number(!isOn(b))-Number(!isOn(a))||
     Number(b.mode!=='default')-Number(a.mode!=='default')||b.grantedAt-a.grantedAt||a.scope.localeCompare(b.scope));
   const first=order[0],pins=new Set(old.filter(isOn).map(g=>JSON.stringify([g.workspace,g.cwd])));
-  // An old explicit OFF or contradictory identity anchors win over an ON.
   const enabled=old.every(isOn)&&pins.size===1;
   return old.length===1&&first.scope===U?first:{...first,scope:U,enabled,mode:enabled?(first.mode??'manual'):'manual',originGrants:old};
 }
@@ -37,8 +30,6 @@ export async function dismissMigration(domain){
   const meta=domain.table('scopeupgrade'),state=meta.get(KEY);
   if(state?.phase==='ready'&&!state.dismissed)await meta.put(KEY,{...state,dismissed:true});
 }
-// Recover the previous version's durable organization decision BEFORE
-// invoking this routine. A partially applied old checkpoint cannot race it.
 export async function unifyDomain(domain){
   const meta=domain.table('scopeupgrade'),existing=meta.get(KEY);
   if(existing?.phase==='ready')return;
@@ -54,8 +45,6 @@ export async function unifyDomain(domain){
     const review=new Map();
     for(const [id,r] of receivers.entries()){
       const b=bindings.get(id),g=merged.get(id);
-      // Native preset defaults without an override retain their virtual
-      // source. Ordinary overlay-only sessions never acquire a new grant.
       if(r.enabled&&(!b||r.scope!==b.scope||!(isOn(g)||!g&&b.source==='preset')))review.set(id,{
         id,reason:!b||r.scope!==b.scope?'inconsistent-receiver-binding':'source-not-granted',
         previousAssistantRequested:true,previousSourceEnabled:!!isOn(g),previousScope:r.scope});
@@ -79,7 +68,5 @@ export async function unifyDomain(domain){
     if(!prior||!isDeepStrictEqual(prior,row))await grants.put(key,row);
     for(const [old] of set)if(old!==key)await grants.delete(old);
   }
-  // No memory body, host logs, binding IDs, timestamps, model config ledger,
-  // forgotten-write tombstones, or prior revision history have been deleted.
   await meta.put(KEY,{...plan,phase:'ready'});
 }

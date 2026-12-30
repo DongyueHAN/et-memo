@@ -16,9 +16,6 @@ const guide = [
  'Use the actual short IDs from your input, never the example IDs. If no safe changes and no unresolved conflict, return {"operations":[],"unresolved":[]}.',
 ].join('\n');
 
-// RC.5 GenerateOptions and DeepSeek Messages serializer do not expose a
-// JSON-schema response format. Accept JSON or one whole fenced JSON response,
-// not embedded objects, prose, multiple fences, tool calls, or reasoning.
 export function parsePlan(text){
  if(typeof text!=='string')fail('JSON_PARSE','Model response must be text.');
  let value=text.trim();
@@ -26,9 +23,6 @@ export function parsePlan(text){
  if(fence)value=fence[1].trim();
  let plan;try{plan=JSON.parse(value)}catch{fail('JSON_PARSE','The response was not one valid JSON object.')}
  if(!plan||typeof plan!=='object'||Array.isArray(plan))fail('PLAN_SHAPE','The plan must be a JSON object.');
- // JSON.parse alone silently accepts duplicate fields (last value wins).
- // Scan the already valid JSON's quoted tokens/containers, comparing decoded
- // keys within each object so even escaped duplicate names are rejected.
  const stack=[];
  for(const match of value.matchAll(/"(?:[^"\\]|\\[\s\S])*"|[{}\[\]]/gu)){
    const token=match[0];
@@ -43,8 +37,6 @@ export function parsePlan(text){
  return plan
 }
 
-// Some adapters ignore AbortSignal. Never wait for an abandoned prepare/next,
-// and never allow a late provider result to apply a plan.
 function boundedWait(promise,signal){
  signal.throwIfAborted();
  return new Promise((resolve,reject)=>{
@@ -71,9 +63,6 @@ function safeError(error,phase,timeout,signal){
  return providerCode(error?.code,phase);
 }
 
-// Actual RC.5 adapter emits block starts, deltas, block ends, usage, finish.
-// A full text block can be used when the adapter emitted no deltas; if both
-// exist they must agree. Reasoning blocks are NEVER collected as model output.
 async function collect(prepared,messages,signal){
  const iter=prepared.stream({...prepared.config,system:guide,messages,signal})[Symbol.asyncIterator]();
  const blocks=new Map();let done=false,total=0;
@@ -100,8 +89,6 @@ async function collect(prepared,messages,signal){
     blocks.set(index,{kind:c.blockType,text:'',open:true});continue;
    }
    if(c.type==='text-delta'){
-    // Identity-less one-shot adapters may supply deltas only; the RC.5
-    // DeepSeek adapter always supplies the full block lifecycle.
     const b=prior??{kind:'text',text:'',open:false,implicit:true};
     if(b.kind!=='text'||(!b.open&&!b.implicit))fail('MODEL_OUTPUT','Unexpected text delta.');
     if(!prior)blocks.set(index,b);append(b,c.text);continue;
@@ -121,7 +108,6 @@ async function collect(prepared,messages,signal){
     }else blocks.set(index,{kind:'reasoning',text:'',open:false});
     continue;
    }
-   // Includes tool-call-delta and any future unsupported content type.
    fail('MODEL_OUTPUT','Unsupported response content.');
   }
  }finally{
@@ -151,8 +137,6 @@ export function createOrganizer({engine,runs,route,llm,clock=Date.now,timeoutMs=
    for(const [id,run] of volatile)if(!runs.get(id)&&run.scope===scope&&(!requestId||requestId===id))result.push({requestId:id,...run});
    result.sort((a,b)=>b.startedAt-a.startedAt||b.updatedAt-a.updatedAt||b.requestId.localeCompare(a.requestId));
    const activeId=busy.get(scope);
-   // Keep the recent list bounded, but do not bury an uncertain commit
-   // or a committed receipt awaiting checkpoint behind ten newer runs.
    const attention=result.filter(run=>run.phase==='committed'||run.checkpointPending===true||
      run.phase==='unknown'&&run.code!=='LEGACY_UNKNOWN');
    return {runs:result.slice(0,10),attention,active:!!activeId,activeRequestId:activeId??null};
@@ -188,8 +172,6 @@ export function createOrganizer({engine,runs,route,llm,clock=Date.now,timeoutMs=
      const selected=target(),service=llm();
      if(!selected||!service?.prepareCall)fail('UNAVAILABLE',diagnosis('UNAVAILABLE'));
      if(selected.provider!==provider||selected.model!==model)fail('ROUTE_CHANGED',diagnosis('ROUTE_CHANGED'));
-     // A pending checkpoint must be writable before dispatch. An ambiguous
-     // failed WAL put latches further edits and calls until the domain reopens.
      try{await engine.recover()}catch(error){if(error instanceof MemoryError&&error.code==='COMMIT_UNCERTAIN')throw error;fail('STORAGE_FAILED',diagnosis('STORAGE_FAILED'))}
      bounded.throwIfAborted();
      const snapshot=(await engine.activeForScope(scope)).filter(r=>r.kind!=='instruction');
@@ -198,17 +180,12 @@ export function createOrganizer({engine,runs,route,llm,clock=Date.now,timeoutMs=
      const payload=JSON.stringify(data);
      if(data.length>64||payload.length>24000)fail('SCOPE_TOO_LARGE',diagnosis('SCOPE_TOO_LARGE'));
      await set(runStage(run,'preparing',now(),{inputCount:data.length}));
-     // The RC.5 public prepareCall configure callback sees EXACT captured
-     // capability metadata. Prefer reasoning off when the route advertises
-     // it, leaving all other routes' default intact. No second lookup/call.
      const prepared=await boundedWait(service.prepareCall({...selected,maxTokens:8192},bounded,(controls,info)=>({
        ...controls,
        ...(Number.isSafeInteger(info?.defaultMaxTokens)?{maxTokens:Math.min(controls.maxTokens,info.defaultMaxTokens)}:{}),
        ...(info?.reasoning?.efforts?.some(e=>e.id==='off')?{reasoningEffort:'off'}:{})
      })),bounded);
      bounded.throwIfAborted();
-     // Persist intent immediately before the single dispatch. This does not
-     // prove the provider received or billed the request.
      await set(runStage(run,'calling',now(),{dispatch:'attempted'}));
      bounded.throwIfAborted();
      const text=await collect(prepared,[{role:'user',content:[{type:'text',text:payload}]}],bounded);
@@ -219,9 +196,6 @@ export function createOrganizer({engine,runs,route,llm,clock=Date.now,timeoutMs=
    }catch(error){
      const actual=read(requestId);
      if(actual&&['committed','succeeded'].includes(actual.phase))return {changed:actual.changed,unresolved:actual.unresolved,checkpointPending:actual.checkpointPending,run:actual};
-     // A checkpoint may have logically committed while the RPC failed;
-     // never overwrite that receipt with a false failure. Only known
-     // pre-commit outcomes say nothing was submitted.
      const prior=actual??run;
      const code=safeError(error,prior.phase,deadline,AbortSignal.any([shutdown,...callerSignal?[callerSignal]:[]]));
      const final=finishRun(prior,code==='COMMIT_UNCERTAIN'?'unknown':'failed',code,now());

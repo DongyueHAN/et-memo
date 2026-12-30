@@ -10,7 +10,6 @@ const PRESET = '@deepseek-ai/dsh-agent-preset';
 const REGISTRY = '@deepseek-ai/dsh-tool-registry-native';
 const PATCH = 'cordis.patch.yml';
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
-// Full raw descriptor, not only the allowlist; never return or persist raw config.
 function canonical(value) {
   if (value === undefined) return ['undefined'];
   if (value === null || ['string','number','boolean'].includes(typeof value)) return [typeof value,value];
@@ -39,9 +38,6 @@ function profileIdentity(profile) {
   return digest([profile.name,...[profile.dir,profile.home,profile.patchPath].map(normalized)]);
 }
 function statOrMissing(path) { try{return lstatSync(path);}catch(e){if(e.code==='ENOENT')return null;throw e;} }
-// ConfigEditor chooses HOME for a home-layer override, and can reconcile argv overlays.
-// Without an authoritative public target API, deliberately refuse all nonempty shared
-// patches and any argv overlay. No YAML guessing, no reads of unrelated profile data.
 function defaultProfileCheck(profile, editor) {
   if (!profile || ![profile.dir,profile.home,profile.patchPath,editor?.documentPath].every(p=>typeof p==='string'&&isAbsolute(p)) ||
       !Array.isArray(profile.overlayPaths) || profile.overlayPaths.length ||
@@ -56,8 +52,6 @@ function defaultProfileCheck(profile, editor) {
     if (shared) {
       if (!shared.isFile()||shared.isSymbolicLink()||shared.size>1_000_000) throw err('CHAT_CONFIG_UNSAFE');
       const source=readFileSync(sharedPath,'utf8').replace(/^\uFEFF/u,'');
-      // Permit only empty file, whitespace/comment lines, or literal empty array.
-      // Do not attempt to parse nonempty YAML, tags, aliases, directives.
       const meaningful=source.split(/\r?\n/u).map(line=>line.trim()).filter(line=>line&&!line.startsWith('#'));
       if (meaningful.length && !(meaningful.length===1&&/^\[\s*\](?:\s+#.*)?$/u.test(meaningful[0]))) throw err('CHAT_CONFIG_UNSAFE');
     }
@@ -65,7 +59,6 @@ function defaultProfileCheck(profile, editor) {
 }
 function inspectConfig(config) {
   if (!config || config.id!=='chat' || !Array.isArray(config.plugins)) throw err('CHAT_CONFIG_UNSAFE');
-  // Require exact one native registry anywhere, and direct unconditionally enabled row.
   const matches=[];
   function scan(rows,depth=0) {
     if(depth>16||!Array.isArray(rows)) throw err('CHAT_CONFIG_UNSAFE');
@@ -137,17 +130,12 @@ export function createChatToolsConfig({configEditor,profileContext,agentPresets,
       ...(code?{reason:safeReasons[code]??safeReasons.CHAT_CONFIG_FAILED}:{}),
     };
   }
-  // Recovery reads effective descriptor and health only; no profile writes.
-  // If an in-flight write is exactly the expected before/after state, checkpoint
-  // the corresponding ownership. Any other descriptor is ambiguous, fail closed.
   async function view(signal) {
     signal?.throwIfAborted();
     let ctx,l,health;
     try {
       l=ledger();ctx=context();
       if(l&&l.profileIdentity!==ctx.identity) {
-        // The ownership ledger is profile-bound. Never reconcile a copied
-        // ledger against an unrelated profile, even with the same descriptor.
         const foreign={...l,stage:'needs-recovery'};
         return {ctx:null,l:foreign,health:false,status:makeStatus(null,foreign,false,'CHAT_CONFIG_RECOVERY')};
       }
@@ -162,9 +150,6 @@ export function createChatToolsConfig({configEditor,profileContext,agentPresets,
           await save(unresolved);l=unresolved;
         }
       }
-      // Observed user removal relinquishes ownership permanently. Re-added
-      // names are thereafter treated as preexisting. Unobserved remove/readd
-      // with identical effective descriptor cannot be distinguished by host.
       if(l?.stage==='complete') {
         const owned=l.owned.filter(name=>ctx.allow.includes(name));
         if(owned.length!==l.owned.length) {
@@ -181,7 +166,6 @@ export function createChatToolsConfig({configEditor,profileContext,agentPresets,
   }
   async function lockedEdit(ctx,expected,next,onDerived=()=>{}) {
     await ctx.editor.edit(ctx.entry,current=>{
-      // Same lock used by ConfigEditor. Re-check higher layers under lock.
       const liveProfile=profileContext?.();
       if(profileIdentity(liveProfile)!==ctx.identity)throw err('CHAT_CONFIG_STALE');
       readProfileLayers(liveProfile,ctx.editor);
@@ -207,17 +191,13 @@ export function createChatToolsConfig({configEditor,profileContext,agentPresets,
         const pending={version:1,profileIdentity:ctx.identity,stage:'pending',owned:[...owned],before:ctx.hash,after,
           beforeOwned:[...owned],afterOwned,operation:enabled?'enable':'disable',updatedAt:Date.now(),nonce:randomUUID()};
         signal?.throwIfAborted();
-        await save(pending); // durable intent before host mutation
-        // From this point complete or recover rather than abort midway.
+        await save(pending);
         let derived=false;
         try {
           await lockedEdit(ctx,ctx.hash,next,()=>{derived=true;});
           let fresh=context();
           if(fresh.identity!==ctx.identity||fresh.hash!==after)throw err('CHAT_CONFIG_STALE');
           if(!await healthy(fresh)) {
-            // A preset row may have activated while its child mount is broken.
-            // Compensate only our exact just-added delta; never overwrite
-            // intervening changes or auto-readd tools removed on restore.
             if(enabled&&introduced.length) {
               try {
                 await lockedEdit(fresh,after,rewrite(fresh.raw,fresh.allow.filter(n=>!introduced.includes(n))));
@@ -232,8 +212,6 @@ export function createChatToolsConfig({configEditor,profileContext,agentPresets,
           await save({...pending,stage:'complete',owned:afterOwned,updatedAt:Date.now(),nonce:randomUUID()});
           return {...(await view()).status,message:'已保存当前 profile 的对话工具配置。重启宿主或新建会话后使用新配置。'};
         } catch(e) {
-          // Do not claim a failure rolled back unless the current descriptor
-          // and healthy preset actually match the durable before state.
           if(e instanceof MemoryError&&e.code==='CHAT_CONFIG_BROKEN')throw e;
           let observed;
           try {observed=context();} catch {}

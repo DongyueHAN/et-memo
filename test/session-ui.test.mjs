@@ -1,4 +1,3 @@
-// Drive shipped public-slot components with isolated deterministic hooks.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';

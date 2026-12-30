@@ -59,8 +59,6 @@ test('persistent natural-question permission, exact source filtering, legacy man
  assert.equal((await f.search(P,{sessionId:'ordinary-a'})).results.length,2);
  assert.ok(f.reads.every(id=>id==='ordinary-a'));
  const old=f.access.statusFor('ordinary-a',f.meta('ordinary-a'));assert.deepEqual(old.scopes,[P]);assert.equal(old.grants[0].mode,'manual');
- // Natural Chinese, direct formatting instructions, and English questions
- // are not dependent on any hardcoded positive "recall" trigger.
  for(const text of ['我之前喜欢什么','我想知道合成关键词','不要用列表，直接告诉我','What did we decide?']){
   f.ask.data.content[0].text=text;assert.equal((await f.search(P,{sessionId:'ordinary-a'})).results.length,2,text);
  }
@@ -120,7 +118,6 @@ test('default source cannot revive from a blank preset switch, explicit source r
  await f.access.allow(P,'bounce');assert.equal((await f.search(P,{sessionId:'bounce'})).results.length,2);
  assert.equal(f.access.statusFor('source-only',f.meta('source-only')).enabled,false);
  await f.access.allow(P,'source-only');assert.equal((await f.search(P,{sessionId:'source-only'})).results.length,2);
- // Existing ordinary authorization is not silently widened across an overlay.
  await f.access.allow(P,'overlay');f.privateScopes.set('overlay',A);
  assert.equal(f.access.statusFor('overlay',f.meta('overlay')).enabled,false);
  assert.equal((await f.search(P,{sessionId:'overlay'})).results.length,0);

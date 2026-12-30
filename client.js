@@ -100,8 +100,6 @@ window.__ModuleLoader__.load({
       return run.phase==='committed'||run.checkpointPending===true||
         run.phase==='unknown'&&run.code!=='LEGACY_UNKNOWN';
     }
-    // A finished RPC and an in-flight status read may arrive in either order.
-    // A durable commit receipt wins over an unconfirmed outcome for this ID.
     function newerRun(previous,next) {
       if(!previous)return next;
       if(!next)return previous;
@@ -122,7 +120,6 @@ window.__ModuleLoader__.load({
       const [reload, setReload] = useState(0);
       const [error, setError] = useState('');
       const [notice, setNotice] = useState('');
-      // The host's unified owner key is internal, not a workspace choice.
       const scope='personal';
       const [busy, setBusy] = useState('');
       const [editing, setEditing] = useState(null);
@@ -132,8 +129,6 @@ window.__ModuleLoader__.load({
       const [review,setReview]=useState(false);
       const [organizationStatus,setOrganizationStatus]=useState(null);
       const [organizationPollError,setOrganizationPollError]=useState(null);
-      // Local to this settings view and scope. Never select a terminal historic
-      // run as the present request merely because it is last in the ledger.
       const [organizationRequest,setOrganizationRequest]=useState(null);
       const flight=useRef(null),lastActive=useRef(null);
       const [revisions,setRevisions]=useState(null);
@@ -148,8 +143,6 @@ window.__ModuleLoader__.load({
       const [chatToolsReload,setChatToolsReload]=useState(0),chatToolsFlight=useRef(null),chatToolsConsent=useRef(null);
       useEffect(()=>subscribe?.(()=>setReload(v=>v+1)),[subscribe]);
       useEffect(()=>{if(historyReview!==null&&historyReview!==state?.historyPolicy?.revision)setHistoryReview(null)},[historyReview,state?.historyPolicy?.revision]);
-      // A saved config is not evidence that a particular live Agent has reloaded.
-      // Only a successful action in this mounted view can prompt for a restart.
       useEffect(()=>{
         if(!chatToolsFeedback||chatToolsFeedback.error)return;
         const timer=setTimeout(()=>setChatToolsFeedback(null),5000);
@@ -163,8 +156,6 @@ window.__ModuleLoader__.load({
           if(!live)return;
           if(result?.ok&&result.value){setChatTools(result.value)}
           else{setChatTools(null);setChatToolsReadError('无法读取原生对话模式配置，请核对当前宿主支持情况。')}
-          // A refreshed revision invalidates a previous approval, even if no
-          // action has been attempted by this view.
           if(chatToolsConsent.current&&result?.value?.revision!==chatToolsConsent.current.revision){
             chatToolsConsent.current=null;setChatToolsReview(null);
           }
@@ -222,8 +213,6 @@ window.__ModuleLoader__.load({
       }, [callHost, reload, stamp]);
 
       const watchedId=organizationRequest?.scope===scope?organizationRequest.requestId:null;
-      // Read the real durable phase. Reattach to a genuinely active host run
-      // after reopening the settings page, but leave completed history folded.
       useEffect(()=>{
         const controller=new AbortController();let live=true,timer,wasActive=lastActive.current?.scope===scope&&lastActive.current.active;
         async function poll(){
@@ -239,9 +228,6 @@ window.__ModuleLoader__.load({
               const attention=(value.attention??[]).filter(r=>r.scope===scope);
               const runs=[...new Map([...recent,...attention].map(r=>[r.requestId,r])).values()];
               let exactFailed=false;
-              // The host's list is bounded to ten. An explicitly watched ID
-              // (or a run newly admitted but not yet in the list) is not the
-              // same as the last historic result.
               for(const requestId of new Set([watchedId,activeId].filter(Boolean))){
                 if(runs.some(r=>r.requestId===requestId))continue;
                 try{
@@ -259,8 +245,6 @@ window.__ModuleLoader__.load({
                   const run=runs.find(r=>r.requestId===previous.requestId);
                   return run?{...previous,run:newerRun(previous.run,run)}:previous;
                 }
-                // Opening/reopening a page during an actual in-flight run is
-                // the only automatic way to select a request for this view.
                 if(activeId)return{scope,requestId:activeId,origin:'resumed',run:runs.find(r=>r.requestId===activeId)};
                 return previous;
               });
@@ -292,8 +276,6 @@ window.__ModuleLoader__.load({
         }catch{
           update(()=>({error:'整理请求连接中断；请查看运行状态，不能据此判断是否已经提交。不会自动重试。'}));
         }finally{
-          // Keep the confirmed ID and its outcome visible on this page, even
-          // after the transport finishes and the ledger is reloaded.
           flight.current=null;setBusy('');setRevisions(null);setReload(v=>v+1);
         }
       }
@@ -393,8 +375,6 @@ window.__ModuleLoader__.load({
       const recent=[...runsById.values()].sort((a,b)=>b.startedAt-a.startedAt||b.updatedAt-a.updatedAt||b.requestId.localeCompare(a.requestId));
       const attention=recent.filter(r=>r.requestId!==currentRun?.requestId&&r.requestId!==otherActiveId&&needsVerification(r));
       const history=recent.filter(r=>!activePhases.has(r.phase)).slice(0,10);
-      // Dismiss only a settled result in this view, not the durable ledger.
-      // An active or genuinely unconfirmed commit/receipt must remain visible.
       const dismissibleCurrent=currentRun&&!activePhases.has(currentRun.phase)&&!needsVerification(currentRun)&&!orgRunning;
       const dismissibleRejection=!currentRun&&!orgRunning&&currentRequest?.error&&['INVALID_INPUT','INVALID_SCOPE','MANUAL_ONLY','FORBIDDEN','ALREADY_REQUESTED','UNAVAILABLE'].includes(currentRequest.errorCode);
       function dismissCurrent(){
@@ -742,8 +722,6 @@ window.__ModuleLoader__.load({
     return {
       inject: ['slots', 'connection'],
       apply(ctx) {
-        // Settings and session seats share one invalidation signal after an authorization
-        // mutation. The persisted host state (never this signal) determines access.
         const listeners=new Set();
         const subscribe=fn=>{listeners.add(fn);return()=>listeners.delete(fn)};
         const accessActions=new Set(['bind-session','set-receiver','set-history-policy']);
@@ -764,9 +742,6 @@ window.__ModuleLoader__.load({
         function Section(props){
           return h(MemorySettings,{callHost,subscribe,stamp:nativeStamp(props)});
         }
-        // Public session seats: the hero is mounted after a real native Session
-        // exists; the utility row is before the existing header More button.
-        // No registration replaces the preset selector, header or workspace tree.
         for(const name of ['conversation.hero.options','conversation.session.header.utilities']){
           ctx.slots.inject(name,()=>ctx.slots.register({name,id:'et-memory-session-controls',order:75},props=>SessionSeat(props,name==='conversation.hero.options'?'hero':'header')));
         }

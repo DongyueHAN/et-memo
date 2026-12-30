@@ -1,5 +1,3 @@
-// Durable, owner-visible manual-run metadata. No model output, reasoning,
-// provider messages, credentials, session contents or request payloads.
 export const RUN_PHASES=['preparing','calling','validating','committing','committed','succeeded','failed','interrupted','unknown'];
 export const ACTIVE_PHASES=new Set(['preparing','calling','validating','committing']);
 export const SAFE_CONFLICT='证据或限定条件不足，保留原文，等待人工确认。';
@@ -70,8 +68,6 @@ export function finishRun(run,phase,code,at,extra={}){
 export function normalizedRun(record){
  if(!record)return null;
  if(record.ledgerVersion===1)return record;
- // The v2 started-only ledger cannot establish even whether a provider was
- // called. Preserve its identity as a terminal unknown/tombstone forever.
  return {...newRun(record.scope,record.startedAt),...(record.originScope?{originScope:record.originScope}:{}),phase:'unknown',dispatch:'unknown',code:'LEGACY_UNKNOWN',diagnostic:diagnosis('LEGACY_UNKNOWN')};
 }
 export function committedView(run){

@@ -2,8 +2,6 @@ import {randomUUID} from 'node:crypto';
 import {z} from 'zod';
 import {MemoryError} from '../core/model.js';
 
-// Separate narrow domain: v6 vox_memory schema stays byte-for-byte the same.
-// Rollback to an old plugin can ignore this domain and retain its own grants.
 const recordSchema=z.object({
   version:z.literal(1),enabled:z.boolean(),epoch:z.string().min(1),changedAt:z.number().int().nonnegative(),
 }).strict();
@@ -25,7 +23,7 @@ export function createGlobalHistoryPolicy({table,onChanged=()=>{},clock=Date.now
     if(expectedRevision!==revision)throw new MemoryError('REVISION_REQUIRED','授权状态已变化，请刷新设置再确认。');
     signal?.throwIfAborted();
     const record={version:1,enabled,epoch:randomUUID(),changedAt:clock()},token={};
-    revision=record.epoch;pending=token;notify(); // synchronous deny/unregister, even before the storage await
+    revision=record.epoch;pending=token;notify();
     const job=serial.catch(()=>{}).then(async()=>{
       signal?.throwIfAborted();if(closed)throw new MemoryError('UNAVAILABLE','历史授权服务已关闭。');
       try{await table.put(KEY,record);saved=record;}

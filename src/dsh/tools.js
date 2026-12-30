@@ -71,8 +71,6 @@ export function buildScopedMemoryTools({engine, scope}) {
       exec.signal?.throwIfAborted?.();
       const results=[];let used=0,truncated=false;
       for(const {record,score,coverage} of hits){
-        // Exact stored statement plus a bounded source projection. Persisted
-        // source metadata may include unrelated host metadata/long quotes.
         const src=record.source??{}, source={kind:src.kind};
         if(typeof src.sessionId==='string')source.sessionId=src.sessionId.slice(0,160);
         if(Number.isSafeInteger(src.seq))source.seq=src.seq;
@@ -105,6 +103,5 @@ export function buildScopedMemoryTools({engine, scope}) {
     },
   };
 
-  // No model-driven writer. Legacy candidates remain reviewable in settings.
   return [searchTool];
 }

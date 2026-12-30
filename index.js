@@ -50,11 +50,6 @@ function turnBoundary(ctx, session) {
 }
 
 
-/**
- * The host half of et-memory. The session log stays DSH's; this plugin stores
- * only explicit memory records, pending candidates, queued directive writes,
- * and which scope a session is allowed to read.
- */
 export async function apply(root, rawConfig = {}) {
   const config = {...DEFAULT_CONFIG, ...rawConfig};
   const domain = await root.storageDomain.open(memoryDomainSpec);
@@ -69,15 +64,11 @@ export async function apply(root, rawConfig = {}) {
     injectionChars: Number.isFinite(config.injectionChars) ? config.injectionChars : DEFAULT_CONFIG.injectionChars,
   });
 
-  // Until all durable rows and their grant keys agree, publish NO tools,
-  // prompts or control RPC. A failed storage write is resumed on next open.
   try {
     await engine.recover();
     await unifyDomain(domain);
     for(const [id] of [...domain.table('couplings').entries()])await settleCoupling(id);
   } catch(error){await domain.close();throw error;}
-  // Reconcile a crashed assistant-on change: its receiver epoch is the commit
-  // point. If it didn't commit, restore exactly the old (possibly absent) grant.
   async function settleCoupling(id){
     const journal=domain.table('couplings'),pending=journal.get(id);
     if(!pending)return;
@@ -105,8 +96,6 @@ export async function apply(root, rawConfig = {}) {
   const updateHistoryTools=()=>{for(const attachment of attachments.values())refreshHistoryTool(attachment)};
   try{policyDomain=await root.storageDomain.open(historyPolicyDomainSpec);historyPolicy=createGlobalHistoryPolicy({table:policyDomain.table('policy'),onChanged:updateHistoryTools});}
   catch(error){await policyDomain?.close().catch(()=>{});policyDomain=null;historyPolicy=createGlobalHistoryPolicy({onChanged:updateHistoryTools});logError(root,'global history policy unavailable; history remains disabled',error)}
-  // Preserve v6's disabled native-default decision as an upgrade hint only.
-  // Explicit receiver toggling thereafter is independent of legacy grants.
   const legacyDefaultOff=new Set([...grantStore.entries()].map(([,g])=>g).filter(g=>g.scope===PERSONAL_SCOPE&&g.enabled===false).map(g=>g.sourceId));
 
   const presetOf=agent=>livePreset(agent,root.get?.('agentPresets'));
@@ -145,9 +134,6 @@ export async function apply(root, rawConfig = {}) {
   const eligible=agent=>liveOwnerSession(agent)&&!receiverMutations.has(String(agent.id))&&
     !archived(String(agent.id))&&roleOf(String(agent.id),presetOf(agent)).enabled&&hasScope(String(agent.id),roleOf(String(agent.id),presetOf(agent)).scope);
 
-  // Ask the selected host root, not our own registration list. For example,
-  // RC.5's shipped chat root permits only web_search/web_fetch. PTC may expose
-  // program bindings rather than direct tools: never override either root.
   function nativeSearchAccess(agent,toolStep){
     try {
       const declarations=toolStep?.agent===agent?toolStep.declarations:agent.ctx?.tools?.getAll?.(agent);
@@ -178,12 +164,7 @@ export async function apply(root, rawConfig = {}) {
   function discardQueued(sessionId){
     return (async()=>{for(const w of await engine.listWrites({state:'queued'}))if(w.source?.sessionId===sessionId)await engine.discardWrite(w.id)})();
   }
-  // The fence is synchronous: old prompt/tool closures and queued writes
-  // cannot use a receiver while its durable permission is being changed.
-  // Serialize same-session changes; no new attachment until the last settles.
   function mutateReceiver(sessionId,work,receiver=true){
-    // Source-only access changes are serialized with assistant-on, but must
-    // not detach tools or cancel learning in an already-admitted native turn.
     const token={};
     if(receiver){receiverMutations.set(sessionId,token);detach(sessionId);}
     const job=Promise.resolve(controlQueues.get(sessionId)).catch(()=>{}).then(async()=>{
@@ -245,7 +226,6 @@ export async function apply(root, rawConfig = {}) {
   async function sessionControls(id,signal){
     await settleNativeBinding(id);signal?.throwIfAborted();
     const native=await sessionCatalog.metadataOne(id,signal),row=native?privacyMetadata(native):null;
-    // Old clients cannot toggle or infer an individual source anymore.
     const source={enabled:false,scope:null,scopes:[],storedScopes:[],allowedScopes:[],defaulted:false,deprecated:true};
     if(!row?.exists)return {sessionId:id,exists:false,source,globalHistory:historyPolicy.read(),
       receiver:{enabled:false,scope:null,allowedScopes:[],defaulted:false},canToggleSource:false,canToggleReceiver:false,reason:'未找到原生会话。'};
@@ -262,8 +242,6 @@ export async function apply(root, rawConfig = {}) {
       reason:row.archived?'会话已归档，不能执行助手；是否可被检索由全局历史授权和宿主可用性决定。':row.derived?'派生或子会话不能启用此功能。':!canEnable&&!role.enabled?'请打开空闲的有效会话后启用助手。':undefined};
   }
 
-  // A global authorization change must not detach memory or interrupt writes;
-  // it independently registers/unregisters only history declarations.
   function refreshHistoryTool(attachment){
     const state=historyPolicy.read();
     if(attachment.historyDispose&&attachment.historyEpoch===state.revision&&state.enabled)return;
@@ -304,12 +282,6 @@ export async function apply(root, rawConfig = {}) {
     if(!eligible(agent))return;
     const sessionId = String(agent.id);
     const current=attachments.get(sessionId),preset=presetOf(agent),role=roleOf(sessionId,preset);
-    // Cordis contextual services are freshly traced proxies on each read.
-    // RC.5 captures a ToolStep before agent/pre-step, and dispatch admits only
-    // the exact captured definitions. Never replace unchanged contributions
-    // or the continuing owner gate just because those proxy identities differ.
-    // Genuine agent/preset/scope/receiver-epoch changes still detach through
-    // the lifecycle hooks and mutation fence.
     if(current?.agent===agent&&current.scope===binding.scope&&current.epoch===role.epoch&&current.preset===preset){refreshHistoryTool(current);return;}
     const scopedTools=agent.ctx?.tools??agent.ctx?.get?.('tools');
     const scopedPrompt=agent.ctx?.systemPrompt??agent.ctx?.get?.('systemPrompt');
@@ -374,13 +346,9 @@ export async function apply(root, rawConfig = {}) {
     const preset=presetOf(agent);
     if(!preset){detach(sessionId,agent);return;}
     let binding=bindingOf(sessionId);
-    // A native Xiaozi Session has a default source scope independently of
-    // the receiver switch. Do not create a binding for source-only ordinary DSH.
     if(!binding&&preset===XIAOZI_PRESET&&config.presetBindings.includes(XIAOZI_PRESET)){
       const inflight=pendingBindings.get(agent);
       if(inflight)return inflight;
-      // Install guarded declarations before the async default binding write:
-      // RC.5 may capture a ToolStep immediately after selecting a preset.
       if(eligible(agent))attach(agent,{scope:PERSONAL_SCOPE});
       const pending=engine.bindSession(sessionId,PERSONAL_SCOPE,{source:'preset'}).then(b=>{
         if(eligible(agent))attach(agent,b);else detach(sessionId,agent);
@@ -392,8 +360,6 @@ export async function apply(root, rawConfig = {}) {
   }
 
   function enqueueEvent(work, label) {
-    // Calls are chained per session so a user/message directive is durably queued
-    // before a fast turn/end can settle it.
     const key = work.sessionId;
     const previous = eventChains.get(key) ?? Promise.resolve();
     const next = previous.then(work.run).catch((error) => {
@@ -406,8 +372,6 @@ export async function apply(root, rawConfig = {}) {
 
   async function resolveWrite(write,snap){
     const sessionId=write.source?.sessionId, current=root.agents.get(sessionId);
-    // A newer live composition must also agree. Disposed/reopened owners
-    // are allowed to settle a proven successful old turn.
     const role=roleOf(sessionId,recordedPreset(snap.session,snap.events));
     const scopeAllowed=!receiverMutations.has(sessionId)&&role.enabled&&role.scope===write.scope&&bindingOf(sessionId)?.scope===write.scope&&
       hasScope(sessionId,write.scope)&&receiverHeaderAllowed(snap.session)&&(!current||eligible(current));
@@ -430,8 +394,6 @@ export async function apply(root, rawConfig = {}) {
     for (const write of await engine.listWrites({state:'queued'})) {
       const sessionId=write.source?.sessionId;
       if(!sessionId||!Number.isInteger(write.source.turn))continue;
-      // Serialize cold recovery with writes or cancellation from the same
-      // Session; never re-scan other user messages to invent new writes.
       enqueueEvent({sessionId,run:async()=>{
         const queued=(await engine.listWrites({state:'queued'})).find(x=>x.id===write.id);
         if(!queued)return;
@@ -442,23 +404,15 @@ export async function apply(root, rawConfig = {}) {
     }
   }
 
-  // RC.5 assembles system sections BEFORE the first user/message is appended.
-  // Read the trusted inbox source at pre-step; required runtime context is then
-  // refreshed by DSH before dispatch. Never borrow the previous turn's owner.
   root.on('agent/pre-step',async ({agent,messages,turn,step},next)=>{
     const sessionId=String(agent.id),preset=presetOf(agent),role=roleOf(sessionId,preset);
     if(!eligible(agent)){
       const wasAttached=attachments.get(sessionId)?.agent===agent;
       detach(sessionId,agent);
-      // A state transition or an unavailable enabled receiver may not slip
-      // a private request through without its exact scope/owner gate.
       if(receiverMutations.has(sessionId)||role.enabled)return {kind:'reject'};
       const previouslyPrivate=!!settingsOf(sessionId)?.everEnabled||
         (!!bindingOf(sessionId)||!preset)&&nativePrivateHistory(agent.session?.header,agent.session?.snapshotEvents());
       if(!preset&&(wasAttached||previouslyPrivate))return {kind:'reject'};
-      // Switching OFF cannot erase previously admitted private content from
-      // native logs. Allow native owner turns, but never hand that old context
-      // to a guest or a new autonomous turn under the disabled receiver.
       if(previouslyPrivate){
         const human=messages.filter(m=>m.source?.kind==='user');
         if(!(human.length?human.every(ownerUser):step>1&&ownerTurn(agent)))return {kind:'reject'};
@@ -472,19 +426,12 @@ export async function apply(root, rawConfig = {}) {
     const continuing=step>1&&binding.gate.turn===turn&&binding.gate.allowed;
     binding.gate.allowed=human.length?human.every(ownerUser):continuing;
     binding.gate.turn=turn;
-    // Both native Xiaozi and the explicitly enabled overlay keep the same
-    // owner turn gate; ordinary source-only sessions remain native.
     return binding.gate.allowed?next():{kind:'reject'};
   });
   root.on('agent/created', ({agent}) => {
-    // This is a serial creation hook. Awaiting the binding and scoped
-    // registration keeps the first user message from racing ahead of them.
     return consider(agent).catch((error) => logError(root, `binding agent ${agent.id}`, error));
   });
   root.on('agent-preset/selected', (sessionId, preset) => {
-    // Native preset changes recompose scoped declarations. Old closures and
-    // pending writes are invalid even if an explicitly enabled receiver
-    // remains ON for the newly selected preset.
     detach(String(sessionId));
     enqueueEvent({sessionId:String(sessionId),run:()=>discardQueued(String(sessionId))},'discarding queued writes after preset change');
     const agent = root.agents.get(sessionId);
@@ -557,9 +504,6 @@ export async function apply(root, rawConfig = {}) {
     })));
   }
 
-  // The graphical manager is optional. It arrives only through DSH's existing
-  // authenticated Connection RPC facility, never through an unauthenticated
-  // localhost endpoint. The handler itself checks the owner principal.
   if (typeof root.inject === 'function') {
     root.inject(['connection'], (connectionCtx) => {
       connectionCtx.effect(() => connectionCtx.connection.rpc.handle(
@@ -580,8 +524,5 @@ export async function apply(root, rawConfig = {}) {
     await domain.close();
   });
 
-  // Recovery uses the durable Session log to decide whether a queued directive
-  // belongs to a completed turn. It is best-effort and never changes visibility
-  // of a queued write.
   void reconcileQueued().catch((error) => logError(root, 'reconciling queued memory', error));
 }

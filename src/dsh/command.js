@@ -31,8 +31,6 @@ function commandHelp() {
   ].join('\n');
 }
 
-// Authorization belongs to the live host. Never cache a principal or a
-// session binding when registering the command.
 export function createMemoryCommand({engine, canUse, bindFromSettings, reportError}) {
   return {
     name: 'et-memory',

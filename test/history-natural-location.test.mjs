@@ -13,7 +13,7 @@ test('complete natural Chinese location questions and placement retain literal s
  }
  const correction='绢灯台周三暂定放在东厅，周四更正为南厅；当前有效地点是南厅。';
  const h=match('绢灯台 放置',correction);
- assert.equal(h?.excerpt,correction); // preserve both prior value and correction, never infer which value is effective
+ assert.equal(h?.excerpt,correction);
 });
 
 test('natural location alias does not delete unknown, multiple entity or identifier anchors',()=>{

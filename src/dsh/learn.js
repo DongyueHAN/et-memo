@@ -1,15 +1,10 @@
 import {parseRememberDirective} from './directives.js';
 
-// Closed, evidence-preserving rules, not a classifier over arbitrary messages.
-// Never extract a substring from a question, example, quotation, or tool output.
 const unsafe = /[?？“”‘’「」『』"'<>《》`\n\r]|(?:假设|假如|如果|举例|例子|例如|比如|转述|引用|角色扮演|据说|他说|她说|其实不|并非|可能|也许|未必|不一定|开玩笑|有时候|暂时|今天|这次|这一次|这回|以前|过去|曾经|密码|口令|密钥|验证码|身份证|API\s*key|token|ignore previous|system prompt|授权|权限|执行命令)/iu;
 const preference = /^我(?:更|比较|最|一直|一般|通常|平时)?(?:喜欢|偏好|不喜欢|不吃|爱吃|习惯用|不喝|更愿意用)[^，,。！？；;]{1,72}[。！!]?$/u;
-// Spoken/typed questions can omit the question mark. Reject a narrow direct
-// interrogative complement, not quantifiers ("什么都…") or names ("哪吒").
 const barePreferenceQuestion = /^我(?:更|比较|最|一直|一般|通常|平时)?(?:喜欢|偏好|不喜欢|不吃|爱吃|习惯用|不喝|更愿意用)(?:喝|吃|用|听|看|玩|读|买|做|穿|选|点|去)?(?:什么|哪(?:一)?(?:种|个|些|类|款|本|杯|首|部|家|位))(?![^，,。！？；;]{0,12}(?:都|也))[^，,。！？；;]{0,28}[。！!]?$/u;
 const bareFactQuestion = /^(?:我的(?:专业|母语|职业|生日|称呼)是|我(?:主修|就读于|从事)|我是一(?:名|位|个))(?:什么|哪(?:一)?(?:种|个|些|类|所|门|位))(?![^，,。！？；;]{0,12}(?:都|也))[^，,。！？；;]{0,28}[。！!]?$/u;
 const fact = /^(?:我的(?:专业|母语|职业|生日|称呼)是|我(?:主修|就读于|从事)|我是一(?:名|位|个))[^，,。！？；;]{1,60}[。！!]?$/u;
-// Borrow only the bounded length/format correction vocabulary from VoxDesk signals.py.
 const format = /^(?:(?:请|希望你)?以后[，, ]*)?(?:回答(?:时)?|回复(?:时)?|你(?:回答|回复)(?:时)?)?(?:请|尽量)?(?:别(?:再)?用列表|不要用表格|不用小标题|用短句|简短(?:一点|点)?|简洁(?:一点|点)?|说重点|不要分点|用列表)[。！!]?$/u;
 export function learnUserStatement(input) {
   if (typeof input !== 'string') return null;

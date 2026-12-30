@@ -1,4 +1,3 @@
-// Safety contraction regression; separate from original v1 development fixture.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {prepareHistoryMatch,historyMatch} from '../src/core/search.js';
@@ -25,7 +24,6 @@ test('do not transfer a distant pronoun field from a different subject',async()=
  const single='霜弦尺是此次虚构道具。'+'这段只用于测试长度，不说明物品属性。'.repeat(28)+'其编号是 QXH429。';
  const incomplete=await search([user(1,single)],'霜弦尺 编号');
  assert.ok(incomplete.every(h=>!h.excerpt.includes('QXH429')));
- // Incompleteness is deliberate: no guarantee of coreference at that distance.
 });
 test('do not attach a value correction across an assistant turn, any hidden boundary or turn marker',async()=>{
  const cases=[

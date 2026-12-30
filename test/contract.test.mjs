@@ -172,8 +172,6 @@ test('history: grant and later retrieval use the effective source role and switc
  f.sourceEvents.push({seq:1,type:'agent-preset/selected',data:{agentPreset:'vox-companion'}});
  await assert.rejects(f.access.allow(scope,'regular'));const before=f.reads.length;
  assert.deepEqual((await f.search()).results,[]);assert.equal(f.reads.length,before);
- // A blank switch back can be ordinary, but a source with prior private
- // turns is never accepted, even if a foreign log were to switch later.
  f.sourceEvents.push({seq:2,type:'turn/start',data:{turn:1}},{seq:3,type:'agent-preset/selected',data:{agentPreset:'chat'}});
  await assert.rejects(f.access.allow(scope,'regular'));
  f.agent.session.snapshotEvents=()=>[f.ask];await assert.rejects(f.search);

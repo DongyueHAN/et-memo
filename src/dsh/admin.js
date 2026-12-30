@@ -46,20 +46,11 @@ function requireEnabled(value){
   if(typeof value!=='boolean')throw new MemoryError('INVALID_INPUT','请明确指定开启或关闭状态。');
   return value;
 }
-/**
- * Owner-only management operations for the settings UI. Agent tools never call
- * this layer and cannot use it to read another scope. The transport must pass
- * an authenticated owner peer; the settings page is not a trust boundary.
- */
 export function createMemoryAdmin({engine,historyAccess,organizer,bindScope,sessionCatalog,
   sessionControls,setSource,setReceiver,listListeners,effectiveGrants,chatTools,migration,dismissMigration,assistantRequired,historyPolicy}) {
   const grants=()=>historyPolicy?[]:historyAccess?.list()??[];
-  // The v6 scope set is fixed; checking a polling/mutation request must
-  // not enumerate every memory, clone evidence or compile a preview.
   const validScopes=[PERSONAL_SCOPE];
   async function ownerState(signal){
-    // Derive metadata-driven defaults only for an explicit owner state read.
-    // Structural rows survive an unavailable source and must stay revocable.
     let authorizations=grants(),grantsMetadataUnavailable=false,effectiveKeys;
     const key=g=>JSON.stringify([g.scope,g.sourceId]);
     if(effectiveGrants&&!historyPolicy){
@@ -67,8 +58,6 @@ export function createMemoryAdmin({engine,historyAccess,organizer,bindScope,sess
         const derived=await effectiveGrants(signal);
         signal?.throwIfAborted();
         if(!Array.isArray(derived))throw new Error('invalid effective grants');
-        // Re-read persisted rows after the async metadata read; a revocation
-        // during the read must not restore a disabled row in this projection.
         authorizations=grants();
         effectiveKeys=new Set();
         const byKey=new Map(authorizations.map(g=>[key(g),g]));

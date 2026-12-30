@@ -72,8 +72,6 @@ test('owner-only native list is metadata-only, filtered by scope/purpose, never 
  assert.equal(bindings.items.find(r=>r.id==='xiaozi-archive').selectable,false);
  assert.deepEqual(bindings.related.map(r=>r.id),['xiaozi-open','xiaozi-archive']);
  assert.equal(f.historyAccess.list().length,0);assert.equal(f.metrics().observations,0);assert.equal(f.metrics().surfaceReads,0);
- // Selecting a list row is only UI choice; the explicit owner grant must
- // re-read the single source, and a new role makes the prior hint irrelevant.
  const row=f.items.find(r=>r.sessionId==='regular-A');row.projections.values.agentPreset='vox-companion';
  const refused=await f.action({type:'grant-history',scope:personal,sourceId:'regular-A'});
  assert.equal(refused.error.code,'HISTORY_DENIED');assert.ok(refused.error.message.includes('小紫'));
@@ -109,11 +107,9 @@ test('unified wipe removes all memory copies; bindings, grants and future new wr
  assert.equal((await engine.history(a.id).catch(e=>e.code)),'NOT_FOUND');assert.equal((await engine.history(old.id).catch(e=>e.code)),'NOT_FOUND');
  assert.deepEqual(await engine.list(),[]);
  assert.ok(tables.forgotten.get(queued.id));assert.equal((await engine.queueWrite(input)).state,'discarded');
- // Existing binding continues to serve new directives; no user bind is lost.
  const reopened=createMemoryEngine({tables});assert.equal(reopened.bindingFor('xiaozi-archive').source,'preset');
  const fresh=await reopened.queueWrite({...input,text:'合成新记忆',idempotencyKey:'synthetic-new-event'});
  await reopened.completeWrite(fresh.id);assert.match(reopened.promptForScopeSync(personal).text,/合成新记忆/);
- // Old cached clients may not widen an old scope wipe to every record.
  assert.equal((await f.action({type:'wipe',scope:beta,scopeContract:6,confirmText:'DELETE'})).error.code,'INVALID_SCOPE');
  assert.equal((await f.action({type:'wipe',scope:personal,confirmText:'DELETE'})).error.code,'CONFIRMATION_REQUIRED');
  assert.deepEqual((await f.handle('state',null,signal,owner)).value.scopes,[personal]);

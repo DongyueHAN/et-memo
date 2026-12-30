@@ -43,8 +43,6 @@ test('native metadata normalizes visible summaries without content scanning or a
  assert.doesNotMatch(JSON.stringify(rows),/sensitiveUnused|must-not-be-returned/);
  const result=await catalog.list({scope:alpha,purpose:'history'},signal);
  assert.deepEqual(result.items.map(r=>r.id),['live']);
- // Internal cwd is necessary for the policy to compare pinned source
- // metadata; the existing owner picker returns only display columns.
  assert.doesNotMatch(JSON.stringify(result),/internal-metadata-only/);
  assert.equal((await catalog.metadataOne('cold',signal)).id,'cold');
  assert.equal(await catalog.metadataOne('missing',signal),null);

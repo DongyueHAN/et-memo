@@ -172,8 +172,6 @@ test('owner-only session controls validate each independently and old grants sha
     ['source','session-a',workspace,true,signal],['receiver','session-a',false,undefined,signal],
     ['source','session-a',workspace,true,signal],['source','session-a',workspace,false,signal],
   ]);
-  // The new controls are explicit; choosing a scope need not create a memory
-  // or bind a native Session, and enabling source never enables receiver.
   assert.deepEqual(await engine.list(),[]);
   assert.deepEqual((await engine.listBindings()).map(b=>b.sessionId),['bound-x']);
 });
@@ -191,7 +189,6 @@ test('owner state merges metadata-derived defaults and legacy grants without res
   const sessionCatalog={describe:(_bindings,gs)=>({grantAvailability:gs.map(g=>({scope:g.scope,sourceId:g.sourceId}))})};
   const handle=createMemoryAdmin({engine,historyAccess,organizer,sessionCatalog,effectiveGrants:async()=>{
     reads++;
-    // Simulate a stale list response after another authenticated request disabled the source.
     stored=[old,stale];all=[old,stale,tombstone];
     return [old,revoked,implicit];
   }});

@@ -50,8 +50,6 @@ export function assertKind(kind) {
 
 export function assertText(text) {
   const value = assertString(text, 'text', {max: MAX_STATEMENT_LENGTH});
-  // A memory is displayed as one quoted data item. Control characters are not useful
-  // content and make source links, logs, and terminal review misleading.
   if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(value)) {
     fail('INVALID_INPUT', 'text contains control characters other than whitespace');
   }
@@ -96,7 +94,6 @@ export function stableId(prefix, key) {
 }
 
 export function revisionKey(id, revision) {
-  // Storage-domain keys are path segments for per-record JSON backends.
   return `${id}__${String(revision).padStart(8, '0')}`;
 }
 

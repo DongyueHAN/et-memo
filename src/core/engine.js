@@ -45,8 +45,6 @@ export function createMemoryEngine({
 } = {}) {
   if (!tables) throw new TypeError('tables are required');
   const {candidates, writes, bindings, maintenance, forgotten,runs} = tables;
-  // One durable decision is the commit point. Until it is fully checkpointed
-  // all reads see its complete overlay, never a partially materialized batch.
   function logical(name) {
     const table=tables[name];
     return {
@@ -60,8 +58,6 @@ export function createMemoryEngine({
   async function checkpoint(){
     const job=maintenance?.get('pending');if(!job)return;
     for(const row of job.rows)await tables[row.table].put(row.key,clone(row.value));
-    // The receipt is part of the SAME durable commit as the rows. Write the
-    // final ledger before deleting that commit marker, including on restart.
     if(job.receipt){
       if(!runs)fail('STORAGE_FAILED','No durable manual-run table.');
       await runs.put(job.receipt.requestId,clone(job.receipt.run));
@@ -210,8 +206,6 @@ export function createMemoryEngine({
     const doomedRevisions = [...revisions.entries()]
       .filter(([key]) => key.startsWith(prefix))
       .map(([key]) => key);
-    // Copies of the deleted text must not remain in candidate or queued
-    // records after the user asked for permanent deletion.
     const linkedCandidates = [...candidates.entries()]
       .filter(([, c]) => c.targetId === id || c.memoryId === id)
       .map(([key]) => key);
@@ -260,8 +254,6 @@ export function createMemoryEngine({
   }
 
   function promptForScopeSync(scope, {at = now(), maxChars = injectionChars, searchAvailable = true} = {}) {
-    // Compilation is pure and returns strings/IDs, never the stored rows.
-    // Avoid copying evidence and archived version payloads just to build a short prompt.
     const active = activeRows(scope, at);
     return compileInjection(active, {now: at, maxChars, searchAvailable});
   }
@@ -551,19 +543,14 @@ export function createMemoryEngine({
         receipt={requestId,run:finishRun(committing,'succeeded','SUCCEEDED',now(),{changed,unresolved,checkpointPending:false})};
       }
       if(!rows.length){
-        // A no-change result needs no WAL rows; its durable outcome is
-        // exactly one ledger write and cannot change records.
         signal?.throwIfAborted();
         if(receipt)await runs.put(requestId,receipt.run);
         return {changed,unresolved,checkpointPending:false};
       }
       if(!maintenance)fail('UNAVAILABLE','No durable maintenance store.');
       signal?.throwIfAborted();
-      try{await maintenance.put('pending',{scope,rows,...receipt?{receipt}:{}})} // atomic logical commit
+      try{await maintenance.put('pending',{scope,rows,...receipt?{receipt}:{}})}
       catch(error){
-        // If a host notification failed after the durable put, the marker
-        // is still the source of truth. Otherwise don't claim no commit:
-        // a storage failure may be ambiguous until the domain reopens.
         if(maintenance.get('pending')?.receipt?.requestId===requestId&&receipt)return {changed,unresolved,checkpointPending:true};
         if(receipt){commitUncertain=true;fail('COMMIT_UNCERTAIN','Maintenance commit could not be confirmed.');}
         throw error;

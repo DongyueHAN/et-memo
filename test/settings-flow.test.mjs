@@ -1,5 +1,3 @@
-// Render the shipped settings component with a deterministic hook/effect driver.
-// This exercises its actual render and handlers (not a screenshot or DOM emulation).
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
